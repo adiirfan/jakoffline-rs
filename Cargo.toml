@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "crates/router",
+    "crates/map",
+    "crates/llm",
+    "crates/ui",
+    "crates/desktop",
+    "crates/android",
+    "crates/ios",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+holo-glass = { git = "https://github.com/holo-collab/holo-glass", rev = "69158b1af73c0444ff8d19766661f3248226a493", features = ["wgpu"] }
+holo-glass-draw = { git = "https://github.com/holo-collab/holo-glass", rev = "69158b1af73c0444ff8d19766661f3248226a493" }
+holo-glass-platform = { git = "https://github.com/holo-collab/holo-glass", rev = "69158b1af73c0444ff8d19766661f3248226a493", features = ["wgpu"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "metal", "gles", "wgsl"] }
+winit = "0.30"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+flate2 = "1"
+tiny-skia = "0.11"
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"

@@ -1,0 +1,1690 @@
+//! Pure-Rust offline Jakarta multi-modal transit router (TransJakarta, Mikrotrans,
+//! MRT Jakarta, LRT Jakarta, LRT Jabodebek, KRL Commuter Line, KA Bandara).
+//!
+//! Reads the compiled `tj_offline.db` SQLite database and runs 2-pass RAPTOR in < 10 ms.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Instant;
+
+pub const TAPOUT_TERMINAL_NAMES: &[&str] = &[
+    "blok m",
+    "blok m jalur 2",
+    "blok m jalur 3",
+    "blok m jalur 4",
+    "blok m jalur 5",
+    "blok m jalur 6",
+];
+
+const GENERIC_PREFIXES: &[&str] = &[
+    "halte busway ",
+    "halte tj ",
+    "halte ",
+    "stasiun ",
+    "st. ",
+    "st ",
+    "terminal ",
+    "busway ",
+    "tj ",
+    "dekat ",
+    "deket ",
+    "sekitar ",
+    "area ",
+    "di ",
+    "ke ",
+    "dari ",
+];
+
+const TRANSFER_PENALTY_SEC: f64 = 360.0;
+const MAX_WAIT_PEN_SEC: f64 = 900.0;
+
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6_371_000.0;
+    let p1 = lat1.to_radians();
+    let p2 = lat2.to_radians();
+    let dp = (lat2 - lat1).to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2);
+    2.0 * r * a.sqrt().atan2((1.0 - a).max(0.0).sqrt())
+}
+
+fn damerau_levenshtein_bounded(a: &str, b: &str, max_d: usize) -> usize {
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let (m, n) = (ab.len(), bb.len());
+    if m.abs_diff(n) > max_d {
+        return max_d + 1;
+    }
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=n {
+            let cost = usize::from(ab[i - 1] != bb[j - 1]);
+            let mut val = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ab[i - 1] == bb[j - 2] && ab[i - 2] == bb[j - 1] {
+                val = val.min(prev2[j - 2] + 1);
+            }
+            curr[j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_d {
+            return max_d + 1;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+fn collapse_spaces(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+pub fn normalize_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() || ch == '.' || ch == '&' || ch == '-' {
+            out.push(ch);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn strip_generic_prefix(norm: &str) -> String {
+    let mut s = norm.to_string();
+    loop {
+        let mut changed = false;
+        for &p in GENERIC_PREFIXES {
+            if s.starts_with(p) && s.len() > p.len() {
+                s = s[p.len()..].trim().to_string();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+pub fn extract_mode_pref(text: &str) -> (String, Option<&'static str>) {
+    let mut s = text.trim().to_lowercase();
+    let mut pref = None;
+    for kw in ["non-brt", "non brt", "nonbrt", "plang", "pengumpan", "feeder", "mikrotrans", "jaklingko"] {
+        if s.contains(kw) {
+            pref = Some("non_brt");
+            s = s.replace(kw, " ");
+        }
+    }
+    if pref.is_none() {
+        for kw in ["halte brt", " brt", "brt "] {
+            if s.contains(kw) {
+                pref = Some("brt");
+                s = s.replace(kw, " ");
+            }
+        }
+    }
+    (normalize_text(&s), pref)
+}
+
+fn category_penalty_sec(cat: &str) -> f64 {
+    match cat {
+        "MRT Jakarta" => -60.0,
+        "LRT Jakarta" | "LRT Jabodebek" | "BRT" => 0.0,
+        "KRL Commuter Line" => 30.0,
+        "Angkutan Umum Integrasi" => 90.0,
+        "Transjabodetabek" | "Rusun" => 120.0,
+        "Mikrotrans" => 180.0,
+        "KA Bandara" | "Royaltrans" => 900.0,
+        "Bus Wisata" => 1200.0,
+        _ => 120.0,
+    }
+}
+
+pub fn stop_type_label(mode: &str, is_brt: bool) -> &'static str {
+    match mode {
+        "mrt" => "MRT",
+        "lrt_j" => "LRT Jakarta",
+        "lrt_jb" => "LRT Jabodebek",
+        "krl" => "KRL",
+        "ka_bandara" => "KA Bandara",
+        _ => {
+            if is_brt {
+                "BRT"
+            } else {
+                "non-BRT"
+            }
+        }
+    }
+}
+
+pub fn estimate_rail_fare(mode: &str, num_stops: usize, dist_km: f64) -> i64 {
+    match mode {
+        "mrt" => (3000 + (num_stops.saturating_sub(1) as i64) * 1000).clamp(3000, 14000),
+        "lrt_j" => 5000,
+        "lrt_jb" => {
+            let extra = (dist_km - 1.0).max(0.0);
+            let raw = 5000 + ((extra * 700.0 / 100.0).round() as i64) * 100;
+            raw.clamp(5000, 20000)
+        }
+        "krl" => {
+            if dist_km <= 25.0 {
+                3000
+            } else {
+                3000 + (((dist_km - 25.0) / 10.0).ceil() as i64) * 1000
+            }
+        }
+        "ka_bandara" => 70000,
+        _ => 3500,
+    }
+}
+
+/// Returns current Jakarta (WIB = UTC+7) `(day_of_week 0=Mon..6=Sun, sec_of_day, "HH:MM")`.
+pub fn current_wib_dow_and_sec() -> (u8, i32, String) {
+    let unix_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_766_394_000);
+    let wib_sec = unix_sec + 7 * 3600;
+    let day_num = wib_sec.div_euclid(86400);
+    // 1970-01-01 was Thursday (index 3 when 0=Mon..6=Sun)
+    let dow = (day_num + 3).rem_euclid(7) as u8;
+    let sec_of_day = wib_sec.rem_euclid(86400) as i32;
+    let hh = sec_of_day / 3600;
+    let mm = (sec_of_day % 3600) / 60;
+    (dow, sec_of_day, format!("{:02}:{:02}", hh, mm))
+}
+
+pub fn parse_time_str(time_str: Option<&str>) -> (i32, String) {
+    if let Some(raw) = time_str {
+        let s = raw.trim().replace('.', ":");
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() >= 2 {
+            if let (Ok(h), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
+                if (0..=29).contains(&h) && (0..=59).contains(&m) {
+                    return (h * 3600 + m * 60, format!("{:02}:{:02}", h % 24, m));
+                }
+            }
+        } else if let Ok(h) = s.parse::<i32>() {
+            if (0..=23).contains(&h) {
+                return (h * 3600, format!("{:02}:00", h));
+            }
+        }
+    }
+    let (_, sec, hhmm) = current_wib_dow_and_sec();
+    (sec, hhmm)
+}
+
+#[derive(Clone, Debug)]
+pub struct Stop {
+    pub stop_id: String,
+    pub name: String,
+    pub norm: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub is_brt: bool,
+    pub mode: String,
+    pub routes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub route_id: String,
+    pub short_name: String,
+    pub long_name: String,
+    pub category: String,
+    pub fare_idr: i64,
+    pub color: String,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Trip {
+    pub trip_id: String,
+    pub route_id: String,
+    pub service_id: String,
+    pub headsign: String,
+    pub direction_id: i32,
+    pub shape_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Poi {
+    pub name: String,
+    pub norm: String,
+    pub aliases: Vec<String>,
+    pub category: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub target_stop_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SeedStop {
+    pub stop_id: String,
+    pub is_brt: bool,
+    pub walk_m: i32,
+    pub walk_sec: i32,
+    pub cross_mode_pen: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteLeg {
+    pub route: String,
+    pub route_name: String,
+    pub category: String,
+    pub mode: String,
+    pub color: String,
+    pub headsign: String,
+    pub board_stop: String,
+    pub alight_stop: String,
+    pub board_stop_type: String,
+    pub alight_stop_type: String,
+    pub num_stops: usize,
+    pub est_ride_min: i32,
+    pub fare_idr: i64,
+    pub coords: Vec<[f64; 2]>,
+    pub board_coord: [f64; 2],
+    pub alight_coord: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferDetail {
+    pub after_leg: usize,
+    pub from_stop: String,
+    pub to_stop: String,
+    pub from_stop_type: String,
+    pub to_stop_type: String,
+    pub walk_m: i32,
+    pub walk_min: i32,
+    pub transfer_type: String,
+    pub tap_note: String,
+    pub from_coord: [f64; 2],
+    pub to_coord: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalkSegment {
+    pub label: String,
+    pub stop_name: String,
+    pub stop_type: String,
+    pub walk_m: i32,
+    pub walk_min: i32,
+    pub from_coord: [f64; 2],
+    pub to_coord: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteOption {
+    pub option: usize,
+    pub transfers: usize,
+    pub est_total_min: i32,
+    pub est_fare_idr: i64,
+    pub fare_note: Option<String>,
+    pub walk_start: Option<WalkSegment>,
+    pub legs: Vec<RouteLeg>,
+    pub transfers_detail: Vec<TransferDetail>,
+    pub walk_end: Option<WalkSegment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteResponse {
+    pub status: String,
+    pub origin: String,
+    pub destination: String,
+    pub origin_coord: [f64; 2],
+    pub destination_coord: [f64; 2],
+    pub query_time: String,
+    pub warning: Option<String>,
+    pub candidates: Vec<String>,
+    pub options: Vec<RouteOption>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NearbyStop {
+    pub stop_id: String,
+    pub name: String,
+    pub stop_type: String,
+    pub mode: String,
+    pub distance_m: i32,
+    pub walk_min: i32,
+    pub lat: f64,
+    pub lon: f64,
+    pub routes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RouteQueryOptions {
+    pub time_str: Option<String>,
+    pub brt_only: bool,
+    pub max_transfers: usize,
+    pub avoid_routes: Vec<String>,
+    pub exclude_combos: Vec<Vec<String>>,
+    pub avoid_modes: Vec<String>,
+    pub preference: String,
+}
+
+#[derive(Clone, Debug)]
+enum Parent {
+    Origin { sid: String, walk_m: i32, walk_sec: i32 },
+    Walk { prev_sid: String, walk_m: i32, walk_sec: i32, is_off: bool, round: usize },
+    Ride { board_sid: String, tid: String, b_idx: usize, a_idx: usize, ride_sec: i32, hw: i32, prev_round: usize },
+}
+
+pub struct TransitRouter {
+    pub stops: HashMap<String, Stop>,
+    pub stops_by_norm: HashMap<String, Vec<String>>,
+    pub stop_list: Vec<Stop>,
+    pub routes: HashMap<String, Route>,
+    pub routes_by_short: HashMap<String, Vec<String>>,
+    pub calendar: HashMap<String, i32>,
+    pub trips: HashMap<String, Trip>,
+    pub shapes: HashMap<String, Vec<[f64; 2]>>,
+    pub trip_freqs: HashMap<String, Vec<(i32, i32, i32)>>,
+    pub trip_stops: HashMap<String, Vec<(String, i32, i32)>>,
+    pub stop_trips: HashMap<String, Vec<String>>,
+    pub transfers: HashMap<String, Vec<(String, i32, i32, bool)>>,
+    pub pois: Vec<Poi>,
+}
+
+impl TransitRouter {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(db_path).map_err(|e| format!("open db {}: {e}", db_path.display()))?;
+
+        let mut stops = HashMap::new();
+        let mut stops_by_norm: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stop_list = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT stop_id, name, lat, lon, is_brt, mode, served_routes_json FROM stops")
+                .map_err(|e| format!("stops query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let rj: String = row.get(6)?;
+                    let routes: Vec<String> = serde_json::from_str(&rj).unwrap_or_default();
+                    let name: String = row.get(1)?;
+                    let norm = normalize_text(&name);
+                    Ok(Stop {
+                        stop_id: row.get(0)?,
+                        name,
+                        norm,
+                        lat: row.get(2)?,
+                        lon: row.get(3)?,
+                        is_brt: row.get::<_, i32>(4)? != 0,
+                        mode: row.get(5)?,
+                        routes,
+                    })
+                })
+                .map_err(|e| format!("stops map: {e}"))?;
+            for r in rows.flatten() {
+                stops_by_norm.entry(r.norm.clone()).or_default().push(r.stop_id.clone());
+                stops.insert(r.stop_id.clone(), r.clone());
+                stop_list.push(r);
+            }
+        }
+
+        let mut routes = HashMap::new();
+        let mut routes_by_short: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT route_id, short_name, long_name, route_desc, fare_idr, color, mode FROM routes")
+                .map_err(|e| format!("routes query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(Route {
+                        route_id: row.get(0)?,
+                        short_name: row.get(1)?,
+                        long_name: row.get(2)?,
+                        category: row.get(3)?,
+                        fare_idr: row.get(4)?,
+                        color: row.get(5)?,
+                        mode: row.get(6)?,
+                    })
+                })
+                .map_err(|e| format!("routes map: {e}"))?;
+            for r in rows.flatten() {
+                routes_by_short
+                    .entry(r.short_name.to_lowercase())
+                    .or_default()
+                    .push(r.route_id.clone());
+                routes.insert(r.route_id.clone(), r);
+            }
+        }
+
+        let mut calendar = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT service_id, days_mask FROM calendar").map_err(|e| format!("{e}"))?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))).map_err(|e| format!("{e}"))?;
+            for (k, v) in rows.flatten() {
+                calendar.insert(k, v);
+            }
+        }
+
+        let mut trips = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT trip_id, route_id, service_id, headsign, direction_id, shape_id FROM trips")
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(Trip {
+                        trip_id: row.get(0)?,
+                        route_id: row.get(1)?,
+                        service_id: row.get(2)?,
+                        headsign: row.get(3)?,
+                        direction_id: row.get(4)?,
+                        shape_id: row.get(5)?,
+                    })
+                })
+                .map_err(|e| format!("{e}"))?;
+            for t in rows.flatten() {
+                trips.insert(t.trip_id.clone(), t);
+            }
+        }
+
+        let mut shapes = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT shape_id, coords_json FROM shapes") {
+            if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                for (shid, cj) in rows.flatten() {
+                    if let Ok(pts) = serde_json::from_str::<Vec<[f64; 2]>>(&cj) {
+                        shapes.insert(shid, pts);
+                    }
+                }
+            }
+        }
+
+        let mut trip_freqs: HashMap<String, Vec<(i32, i32, i32)>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT trip_id, start_sec, end_sec, headway_sec FROM trip_frequencies")
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?, row.get::<_, i32>(3)?)))
+                .map_err(|e| format!("{e}"))?;
+            for (tid, s, e, hw) in rows.flatten() {
+                trip_freqs.entry(tid).or_default().push((s, e, hw));
+            }
+        }
+
+        let mut trip_stops: HashMap<String, Vec<(String, i32, i32)>> = HashMap::new();
+        let mut stop_trips: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT trip_id, stop_id, arr_sec, dep_sec FROM trip_stops ORDER BY trip_id, seq")
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i32>(2)?, row.get::<_, i32>(3)?)))
+                .map_err(|e| format!("{e}"))?;
+            for (tid, sid, arr, dep) in rows.flatten() {
+                trip_stops.entry(tid.clone()).or_default().push((sid.clone(), arr, dep));
+                let entry = stop_trips.entry(sid).or_default();
+                if entry.last().map(|x| x.as_str()) != Some(tid.as_str()) {
+                    entry.push(tid);
+                }
+            }
+        }
+
+        let mut transfers: HashMap<String, Vec<(String, i32, i32, bool)>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT from_stop_id, to_stop_id, walk_m, walk_sec, is_official FROM transfers")
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i32>(2)?, row.get::<_, i32>(3)?, row.get::<_, i32>(4)? != 0))
+                })
+                .map_err(|e| format!("{e}"))?;
+            for (a, b, wm, ws, off) in rows.flatten() {
+                transfers.entry(a).or_default().push((b, wm, ws, off));
+            }
+        }
+
+        let mut pois = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT name, aliases_json, category, lat, lon, target_stop_name FROM pois")
+                .map_err(|e| format!("{e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let name: String = row.get(0)?;
+                    let aj: String = row.get(1)?;
+                    let raw_a: Vec<String> = serde_json::from_str(&aj).unwrap_or_default();
+                    let aliases = raw_a.into_iter().map(|a| normalize_text(&a)).collect();
+                    Ok(Poi {
+                        norm: normalize_text(&name),
+                        name,
+                        aliases,
+                        category: row.get(2)?,
+                        lat: row.get(3)?,
+                        lon: row.get(4)?,
+                        target_stop_name: row.get(5)?,
+                    })
+                })
+                .map_err(|e| format!("{e}"))?;
+            for p in rows.flatten() {
+                pois.push(p);
+            }
+        }
+
+        Ok(TransitRouter {
+            stops,
+            stops_by_norm,
+            stop_list,
+            routes,
+            routes_by_short,
+            calendar,
+            trips,
+            shapes,
+            trip_freqs,
+            trip_stops,
+            stop_trips,
+            transfers,
+            pois,
+        })
+    }
+
+    pub fn nearest_stops_at(&self, lat: f64, lon: f64, limit: usize) -> Vec<NearbyStop> {
+        let mut hits: Vec<(f64, &Stop)> = self
+            .stop_list
+            .iter()
+            .filter(|s| (s.lat - lat).abs() <= 0.03 && (s.lon - lon).abs() <= 0.03)
+            .map(|s| (haversine_m(lat, lon, s.lat, s.lon), s))
+            .filter(|(d, _)| *d <= 2000.0)
+            .collect();
+        hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (d, s) in hits {
+            if !seen.insert(s.name.clone()) {
+                continue;
+            }
+            let wm = d.round() as i32;
+            out.push(NearbyStop {
+                stop_id: s.stop_id.clone(),
+                name: s.name.clone(),
+                stop_type: stop_type_label(&s.mode, s.is_brt).to_string(),
+                mode: s.mode.clone(),
+                distance_m: wm,
+                walk_min: if wm > 30 { ((wm as f64) / 72.0).round().max(1.0) as i32 } else { 0 },
+                lat: s.lat,
+                lon: s.lon,
+                routes: s.routes.iter().take(8).cloned().collect(),
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    fn score_match(q: &str, q_stripped: &str, cand: &str) -> f64 {
+        if q.is_empty() || cand.is_empty() {
+            return 0.0;
+        }
+        if q == cand || q_stripped == cand {
+            return 1.0;
+        }
+        let qu = if q_stripped.is_empty() { q } else { q_stripped };
+        // Handle missing/extra spaces like "pik2" == "pik 2", "blokm" == "blok m"
+        if qu.len() >= 4 && collapse_spaces(qu) == collapse_spaces(cand) {
+            return 0.99;
+        }
+        if cand.split_whitespace().any(|w| w == qu) || cand.contains(&format!(" {qu} ")) || cand.starts_with(&format!("{qu} ")) || cand.ends_with(&format!(" {qu}")) {
+            return (0.72 + 0.17 * (qu.len() as f64 / cand.len().max(1) as f64)).min(0.89);
+        }
+        if qu.len() >= 4 && cand.contains(qu) {
+            return 0.66 + 0.14 * (qu.len() as f64 / cand.len().max(1) as f64);
+        }
+        let qt: HashSet<&str> = qu.split_whitespace().collect();
+        let ct: HashSet<&str> = cand.split_whitespace().collect();
+        let inter = qt.intersection(&ct).count();
+        if inter > 0 {
+            let union = qt.union(&ct).count().max(1);
+            let tok_sc = 0.50 + 0.42 * (inter as f64 / union as f64);
+            if tok_sc >= 0.65 {
+                return tok_sc;
+            }
+        }
+
+        // Fast Damerau-Levenshtein fuzzy typo fallback (1-2 letter typos like "pamulanh" -> "pamulang", "mangarai" -> "manggarai")
+        let qlen = qu.chars().count();
+        if qlen >= 4 {
+            let max_d = if qlen >= 7 { 2 } else { 1 };
+            let clen = cand.chars().count();
+            if qlen.abs_diff(clen) <= max_d {
+                let d = damerau_levenshtein_bounded(qu, cand, max_d);
+                if d <= max_d {
+                    let sim = 1.0 - (d as f64 / qlen.max(clen).max(1) as f64);
+                    if sim >= 0.72 {
+                        return 0.56 + 0.30 * sim;
+                    }
+                }
+            }
+            // Single-word typo against multi-word candidate token (e.g. "gondangda" vs "stasiun gondangdia")
+            if !qu.contains(' ') {
+                let mut best_sim = 0.0f64;
+                for w in cand.split_whitespace() {
+                    let wlen = w.chars().count();
+                    if wlen < 4 || qlen.abs_diff(wlen) > max_d {
+                        continue;
+                    }
+                    let d = damerau_levenshtein_bounded(qu, w, max_d);
+                    if d <= max_d {
+                        let sim = 1.0 - (d as f64 / qlen.max(wlen).max(1) as f64);
+                        if sim >= 0.75 && sim > best_sim {
+                            best_sim = sim;
+                        }
+                    }
+                }
+                if best_sim >= 0.75 {
+                    return 0.55 + 0.24 * best_sim;
+                }
+            } else if inter > 0 {
+                let union = qt.union(&ct).count().max(1);
+                return 0.50 + 0.42 * (inter as f64 / union as f64);
+            }
+        }
+        0.0
+    }
+
+    fn seeds_around(&self, lat: f64, lon: f64) -> Vec<SeedStop> {
+        let mut rail = Vec::new();
+        let mut brt = Vec::new();
+        let mut other = Vec::new();
+        for s in &self.stop_list {
+            if (s.lat - lat).abs() > 0.03 || (s.lon - lon).abs() > 0.03 {
+                continue;
+            }
+            let d = haversine_m(lat, lon, s.lat, s.lon);
+            if s.mode != "tj" && d <= 1500.0 {
+                rail.push((d, s));
+            } else if s.is_brt && d <= 1500.0 {
+                brt.push((d, s));
+            } else if !s.is_brt && d <= 800.0 {
+                other.push((d, s));
+            }
+        }
+        rail.sort_by(|a, b| a.0.total_cmp(&b.0));
+        brt.sort_by(|a, b| a.0.total_cmp(&b.0));
+        other.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::new();
+        for (d, s) in rail.into_iter().take(5).chain(brt.into_iter().take(5)).chain(other.into_iter().take(6)) {
+            let wm = d.round() as i32;
+            out.push(SeedStop {
+                stop_id: s.stop_id.clone(),
+                is_brt: s.is_brt,
+                walk_m: wm,
+                walk_sec: if wm > 0 { ((wm as f64) / 1.2).round() as i32 } else { 0 },
+                cross_mode_pen: 0.0,
+            });
+        }
+        out
+    }
+
+    fn expand_stop_seeds(&self, stop: &Stop) -> Vec<SeedStop> {
+        let mut out = vec![SeedStop {
+            stop_id: stop.stop_id.clone(),
+            is_brt: stop.is_brt,
+            walk_m: 0,
+            walk_sec: 0,
+            cross_mode_pen: 0.0,
+        }];
+        let mut cands = Vec::new();
+        for s in &self.stop_list {
+            if s.stop_id == stop.stop_id {
+                continue;
+            }
+            if (s.lat - stop.lat).abs() > 0.012 || (s.lon - stop.lon).abs() > 0.012 {
+                continue;
+            }
+            let d = haversine_m(stop.lat, stop.lon, s.lat, s.lon);
+            let max_d = if s.mode != "tj" || stop.mode != "tj" {
+                750.0
+            } else if s.is_brt {
+                450.0
+            } else {
+                550.0
+            };
+            if d <= max_d {
+                cands.push((d, s));
+            }
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (d, s) in cands.into_iter().take(16) {
+            let wm = d.round() as i32;
+            let pen = if stop.is_brt && !s.is_brt && s.mode == "tj" {
+                240.0
+            } else if s.is_brt != stop.is_brt || s.mode != stop.mode {
+                60.0
+            } else {
+                0.0
+            };
+            out.push(SeedStop {
+                stop_id: s.stop_id.clone(),
+                is_brt: s.is_brt,
+                walk_m: wm,
+                walk_sec: ((wm as f64) / 1.2).round() as i32,
+                cross_mode_pen: pen,
+            });
+        }
+        out
+    }
+
+    fn seeds_around_wide(&self, lat: f64, lon: f64, radius_m: f64) -> HashMap<String, SeedStop> {
+        let deg = (radius_m / 111_000.0) * 1.2 + 0.005;
+        let mut hits: Vec<(f64, &Stop)> = self
+            .stop_list
+            .iter()
+            .filter(|s| (s.lat - lat).abs() <= deg && (s.lon - lon).abs() <= deg)
+            .map(|s| (haversine_m(lat, lon, s.lat, s.lon), s))
+            .filter(|(d, _)| *d <= radius_m)
+            .collect();
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut map = HashMap::new();
+        for (d, s) in hits.into_iter().take(24) {
+            let wm = d.round() as i32;
+            map.insert(
+                s.stop_id.clone(),
+                SeedStop {
+                    stop_id: s.stop_id.clone(),
+                    is_brt: s.is_brt,
+                    walk_m: wm,
+                    walk_sec: if wm > 0 { ((wm as f64) / 1.2).round() as i32 } else { 0 },
+                    cross_mode_pen: 0.0,
+                },
+            );
+        }
+        map
+    }
+
+    fn resolve_place(&self, query: &str) -> Result<(String, [f64; 2], Option<String>, Vec<SeedStop>), Vec<String>> {
+        let (q, mode_pref) = extract_mode_pref(query);
+        let q_stripped = strip_generic_prefix(&q);
+        if q.is_empty() {
+            return Err(vec![]);
+        }
+
+        let mut best_poi: Option<(f64, &Poi)> = None;
+        for p in &self.pois {
+            let mut sc = Self::score_match(&q, &q_stripped, &p.norm);
+            for a in &p.aliases {
+                sc = sc.max(Self::score_match(&q, &q_stripped, a));
+            }
+            if sc >= 0.999 {
+                sc = if p.category == "halte_alias" {
+                    1.03
+                } else if p.category == "gazetteer" {
+                    0.985
+                } else {
+                    1.02
+                };
+            } else if p.category == "gazetteer" {
+                sc -= 0.04;
+            }
+            if sc >= 0.55 && best_poi.map(|(b, _)| sc > b).unwrap_or(true) {
+                best_poi = Some((sc, p));
+            }
+        }
+
+        let mut best_stop: Option<(f64, &Stop)> = None;
+        if mode_pref.is_some() || best_poi.map(|(sc, _)| sc < 1.02).unwrap_or(true) {
+            for s in &self.stop_list {
+                let mut sc = Self::score_match(&q, &q_stripped, &s.norm);
+                if sc < 0.55 {
+                    continue;
+                }
+                if mode_pref == Some("non_brt") {
+                    sc += if s.is_brt { -0.25 } else { 0.08 };
+                } else if mode_pref == Some("brt") {
+                    sc += if s.is_brt { 0.12 } else { -0.20 };
+                } else if sc >= 0.999 {
+                    sc = if s.is_brt || s.mode != "tj" { 1.01 } else { 0.995 };
+                } else if s.is_brt || s.mode != "tj" {
+                    sc += 0.04;
+                }
+                if best_stop.map(|(b, _)| sc > b).unwrap_or(true) {
+                    best_stop = Some((sc, s));
+                }
+            }
+        }
+
+        let use_poi = match (best_poi, best_stop) {
+            (Some((ps, _)), Some((ss, _))) => ps >= ss,
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        if use_poi {
+            let p = best_poi.unwrap().1;
+            if let Some(target_nm) = &p.target_stop_name {
+                let tn = normalize_text(target_nm);
+                if let Some(sids) = self.stops_by_norm.get(&tn) {
+                    if let Some(s) = sids.first().and_then(|id| self.stops.get(id)) {
+                        return Ok((p.name.clone(), [s.lon, s.lat], Some(s.stop_id.clone()), self.expand_stop_seeds(s)));
+                    }
+                }
+            }
+            let mut seeds = self.seeds_around(p.lat, p.lon);
+            if seeds.is_empty() {
+                seeds = self.seeds_around_wide(p.lat, p.lon, 7500.0).into_values().collect();
+            }
+            if seeds.is_empty() {
+                return Err(vec![]);
+            }
+            return Ok((p.name.clone(), [p.lon, p.lat], None, seeds));
+        }
+
+        if let Some((_, s)) = best_stop {
+            return Ok((s.name.clone(), [s.lon, s.lat], Some(s.stop_id.clone()), self.expand_stop_seeds(s)));
+        }
+        Err(vec![])
+    }
+
+    pub fn slice_trip_shape(&self, trip_id: &str, b_idx: usize, a_idx: usize) -> Vec<[f64; 2]> {
+        let Some(t_stops) = self.trip_stops.get(trip_id) else { return vec![] };
+        if a_idx <= b_idx || a_idx >= t_stops.len() {
+            return vec![];
+        }
+        let stop_coords: Vec<[f64; 2]> = t_stops[b_idx..=a_idx]
+            .iter()
+            .filter_map(|(sid, _, _)| self.stops.get(sid).map(|s| [s.lon, s.lat]))
+            .collect();
+        let Some(trip) = self.trips.get(trip_id) else { return stop_coords };
+        let Some(shape) = self.shapes.get(&trip.shape_id) else { return stop_coords };
+        if shape.len() < 2 {
+            return stop_coords;
+        }
+        let n_sh = shape.len();
+        let window = ((n_sh as f64 * 0.45) as usize).max(80);
+        let mut cursor = 0usize;
+        let mut start_sh = 0usize;
+        let mut end_sh = 0usize;
+        for (k, (sid, _, _)) in t_stops.iter().enumerate().take(a_idx + 1) {
+            let Some(st) = self.stops.get(sid) else { continue };
+            let hi = (cursor + window).min(n_sh);
+            let mut best_j = cursor;
+            let mut best_d2 = 1e9_f64;
+            for j in cursor..hi {
+                let dx = shape[j][0] - st.lon;
+                let dy = shape[j][1] - st.lat;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_j = j;
+                }
+            }
+            if best_d2 < 0.0002 {
+                cursor = best_j;
+            }
+            if k == b_idx {
+                start_sh = cursor;
+            }
+            if k == a_idx {
+                end_sh = cursor;
+            }
+        }
+        if end_sh > start_sh && !stop_coords.is_empty() {
+            let mut out = Vec::with_capacity(end_sh - start_sh + 3);
+            out.push(stop_coords[0]);
+            out.extend_from_slice(&shape[start_sh..=end_sh]);
+            out.push(*stop_coords.last().unwrap());
+            return out;
+        }
+        stop_coords
+    }
+
+    fn run_raptor_pass(
+        &self,
+        orig_seeds: &HashMap<String, SeedStop>,
+        dest_seeds: &HashMap<String, SeedStop>,
+        active_trips: &HashMap<String, i32>,
+        max_transfers: usize,
+        prefer_brt_backbone: bool,
+        soft_avoid: &HashSet<String>,
+        orig_coord: [f64; 2],
+        dest_coord: [f64; 2],
+        orig_matched: Option<&str>,
+        dest_matched: Option<&str>,
+    ) -> Vec<(f64, RouteOption)> {
+        let inf = 1e12_f64;
+        let max_legs = max_transfers + 1;
+        let mut round_cost: Vec<HashMap<String, f64>> = vec![HashMap::new(); max_legs + 1];
+        let mut round_parent: Vec<HashMap<String, Parent>> = vec![HashMap::new(); max_legs + 1];
+
+        for (sid, seed) in orig_seeds {
+            let walk_cost = seed.walk_sec as f64 + ((seed.walk_m - 600).max(0) as f64) * 1.5;
+            round_cost[0].insert(sid.clone(), walk_cost + seed.cross_mode_pen);
+            round_parent[0].insert(
+                sid.clone(),
+                Parent::Origin { sid: sid.clone(), walk_m: seed.walk_m, walk_sec: seed.walk_sec },
+            );
+        }
+
+        let mut marked: HashSet<String> = orig_seeds.keys().cloned().collect();
+        let mut dest_cands: Vec<(f64, usize, String)> = Vec::new();
+
+        for r in 1..=max_legs {
+            let prev_cost = round_cost[r - 1].clone();
+            let mut cur_cost: HashMap<String, f64> = HashMap::new();
+            let mut cur_parent: HashMap<String, Parent> = HashMap::new();
+
+            let mut trips_to_scan: HashSet<&String> = HashSet::new();
+            for sid in &marked {
+                if let Some(tids) = self.stop_trips.get(sid) {
+                    for tid in tids {
+                        if active_trips.contains_key(tid) {
+                            trips_to_scan.insert(tid);
+                        }
+                    }
+                }
+            }
+
+            let mut improved: HashSet<String> = HashSet::new();
+            for tid in trips_to_scan {
+                let trip = &self.trips[tid];
+                let route = &self.routes[&trip.route_id];
+                if prefer_brt_backbone && route.mode != "tj" {
+                    continue;
+                }
+                let hw = active_trips[tid];
+                let wait_pen = ((hw as f64) * 0.5).min(MAX_WAIT_PEN_SEC);
+                let mut cat_pen = category_penalty_sec(&route.category);
+                let t_stops = &self.trip_stops[tid];
+                if prefer_brt_backbone && route.category != "BRT" {
+                    let touches_brt = t_stops.iter().any(|(s, _, _)| self.stops.get(s).map(|st| st.is_brt).unwrap_or(false));
+                    let hits_dest = t_stops.iter().any(|(s, _, _)| dest_seeds.contains_key(s));
+                    if !(touches_brt || hits_dest) {
+                        cat_pen += 900.0;
+                    } else if route.category == "Mikrotrans" {
+                        cat_pen += 600.0;
+                    }
+                }
+                let t_pen = if r > 1 { TRANSFER_PENALTY_SEC } else { 0.0 };
+                let av_pen = if soft_avoid.contains(&route.short_name.to_lowercase()) { 1800.0 } else { 0.0 };
+                let board_overhead = wait_pen + cat_pen + t_pen + av_pen;
+
+                let mut best_board_eff = inf;
+                let mut best_board_idx: Option<usize> = None;
+                let mut best_board_dep = 0;
+                let mut best_board_sid = String::new();
+
+                for (idx, (sid, arr_sec, dep_sec)) in t_stops.iter().enumerate() {
+                    if let Some(b_idx) = best_board_idx {
+                        if sid != &best_board_sid {
+                            let ride_sec = (*arr_sec - best_board_dep).max(0);
+                            let arr_cost = best_board_eff + *arr_sec as f64;
+                            if arr_cost < *cur_cost.get(sid).unwrap_or(&inf)
+                                && arr_cost < *round_cost[r - 1].get(sid).unwrap_or(&inf)
+                            {
+                                cur_cost.insert(sid.clone(), arr_cost);
+                                cur_parent.insert(
+                                    sid.clone(),
+                                    Parent::Ride {
+                                        board_sid: best_board_sid.clone(),
+                                        tid: tid.clone(),
+                                        b_idx,
+                                        a_idx: idx,
+                                        ride_sec,
+                                        hw,
+                                        prev_round: r - 1,
+                                    },
+                                );
+                                improved.insert(sid.clone());
+                            }
+                        }
+                    }
+
+                    if best_board_idx.is_some()
+                        && self.stops.get(sid).map(|s| TAPOUT_TERMINAL_NAMES.contains(&s.norm.as_str())).unwrap_or(false)
+                    {
+                        best_board_eff = inf;
+                        best_board_idx = None;
+                    }
+
+                    if let Some(&pc) = prev_cost.get(sid) {
+                        let mut reboard_pen = 0.0;
+                        if r > 1 {
+                            if let Some(Parent::Ride { .. }) = round_parent[r - 1].get(sid) {
+                                let st = &self.stops[sid];
+                                let same_rail = (st.mode == "krl" || st.mode == "lrt_jb") && route.mode == st.mode;
+                                let must_tapout = !same_rail
+                                    && (!st.is_brt || TAPOUT_TERMINAL_NAMES.contains(&st.norm.as_str()) || route.category == "Mikrotrans");
+                                if must_tapout {
+                                    reboard_pen = if prefer_brt_backbone { 1800.0 } else { 480.0 };
+                                }
+                            }
+                        }
+                        // Standard RAPTOR trip-boarding invariant: minimize (pc + overhead - dep_sec)
+                        // so boarding at a later stop along a loop trip (e.g. Slipi Kemanggisan 1 after u-turn)
+                        // beats boarding earlier and riding around the u-turn!
+                        let cand_eff = pc + board_overhead + reboard_pen - *dep_sec as f64;
+                        if cand_eff < best_board_eff {
+                            best_board_eff = cand_eff;
+                            best_board_idx = Some(idx);
+                            best_board_dep = *dep_sec;
+                            best_board_sid = sid.clone();
+                        }
+                    }
+                }
+            }
+
+            for sid in &improved {
+                if let Some(ds) = dest_seeds.get(sid) {
+                    let walk_c = ds.walk_sec as f64 + ((ds.walk_m - 600).max(0) as f64) * 1.5;
+                    dest_cands.push((cur_cost[sid] + walk_c + ds.cross_mode_pen, r, sid.clone()));
+                }
+            }
+
+            round_cost[r] = cur_cost.clone();
+            round_parent[r] = cur_parent;
+
+            let mut next_marked = improved.clone();
+            if r < max_legs {
+                for sid in &improved {
+                    let base_c = cur_cost[sid];
+                    if let Some(trs) = self.transfers.get(sid) {
+                        for (to_sid, wm, ws, is_off) in trs {
+                            if to_sid == sid {
+                                continue;
+                            }
+                            let mut wc = base_c + *ws as f64;
+                            if !*is_off {
+                                wc += if prefer_brt_backbone { 1800.0 } else { 480.0 };
+                            }
+                            if wc < *round_cost[r].get(to_sid).unwrap_or(&inf)
+                                && wc < *prev_cost.get(to_sid).unwrap_or(&inf)
+                            {
+                                round_cost[r].insert(to_sid.clone(), wc);
+                                round_parent[r].insert(
+                                    to_sid.clone(),
+                                    Parent::Walk { prev_sid: sid.clone(), walk_m: *wm, walk_sec: *ws, is_off: *is_off, round: r },
+                                );
+                                next_marked.insert(to_sid.clone());
+                                if let Some(ds) = dest_seeds.get(to_sid) {
+                                    let walk_c = ds.walk_sec as f64 + ((ds.walk_m - 600).max(0) as f64) * 1.5;
+                                    dest_cands.push((wc + walk_c + ds.cross_mode_pen, r, to_sid.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            marked = next_marked;
+            if marked.is_empty() {
+                break;
+            }
+        }
+
+        dest_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::new();
+        for (cost, r_end, dest_sid) in dest_cands.into_iter().take(60) {
+            if let Some(opt) = self.reconstruct(
+                r_end,
+                &dest_sid,
+                &round_parent,
+                &dest_seeds[&dest_sid],
+                orig_coord,
+                dest_coord,
+                orig_matched,
+                dest_matched,
+            ) {
+                // Allow opposite-direction terminus re-boarding of the same route (e.g. T31 arah PIK 2 -> Shelter PIK 2 -> T31 arah Blok M),
+                // while still rejecting duplicate same-direction boarding and stop-revisit loops.
+                let unique_route_dirs: HashSet<(&str, &str)> = opt
+                    .legs
+                    .iter()
+                    .map(|l| (l.route.as_str(), l.headsign.as_str()))
+                    .collect();
+                // Reject backtracking loops AND useless destination-overshoot legs
+                // (e.g. already arriving at Term. Poris Plawad then boarding T12 away to Taman Royal!)
+                let dest_norm = dest_matched
+                    .and_then(|sid| self.stops.get(sid))
+                    .map(|s| normalize_text(&s.name));
+                let mut visited_stops: HashSet<String> = HashSet::new();
+                let mut has_loop = false;
+                for (li, leg) in opt.legs.iter().enumerate() {
+                    let b = normalize_text(&leg.board_stop);
+                    let a = normalize_text(&leg.alight_stop);
+                    if b == a || visited_stops.contains(&a) {
+                        has_loop = true;
+                        break;
+                    }
+                    if let Some(dn) = &dest_norm {
+                        if &b == dn || (li + 1 < opt.legs.len() && &a == dn) {
+                            has_loop = true;
+                            break;
+                        }
+                    }
+                    visited_stops.insert(b);
+                    visited_stops.insert(a);
+                }
+                if !has_loop && opt.legs.len() >= 2 {
+                    if let Some(last) = opt.legs.last() {
+                        if let (Some(bc), Some(ac)) = (last.coords.first(), last.coords.last()) {
+                            let d_board = haversine_m(bc[1], bc[0], dest_coord[1], dest_coord[0]);
+                            let d_alight = haversine_m(ac[1], ac[0], dest_coord[1], dest_coord[0]);
+                            if d_board <= 600.0 && d_alight > d_board + 80.0 {
+                                has_loop = true;
+                            }
+                        }
+                    }
+                }
+                if !has_loop && unique_route_dirs.len() == opt.legs.len() && !opt.legs.is_empty() {
+                    out.push((cost, opt));
+                }
+            }
+        }
+        out
+    }
+
+    fn reconstruct(
+        &self,
+        r_end: usize,
+        dest_sid: &str,
+        round_parent: &[HashMap<String, Parent>],
+        dest_seed: &SeedStop,
+        orig_coord: [f64; 2],
+        dest_coord: [f64; 2],
+        orig_matched: Option<&str>,
+        dest_matched: Option<&str>,
+    ) -> Option<RouteOption> {
+        enum Step {
+            Walk { from_sid: String, to_sid: String, walk_m: i32, walk_sec: i32, is_sky: bool },
+            Ride { board_sid: String, alight_sid: String, tid: String, b_idx: usize, a_idx: usize, ride_sec: i32, hw: i32 },
+        }
+        let mut steps = Vec::new();
+        let mut cur_r = r_end;
+        let mut cur_sid = dest_sid.to_string();
+        let (start_sid, start_wm, start_ws);
+
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > 20 {
+                return None;
+            }
+            match round_parent[cur_r].get(&cur_sid)? {
+                Parent::Origin { sid, walk_m, walk_sec } => {
+                    start_sid = sid.clone();
+                    start_wm = *walk_m;
+                    start_ws = *walk_sec;
+                    break;
+                }
+                Parent::Walk { prev_sid, walk_m, walk_sec, is_off, round } => {
+                    steps.push(Step::Walk {
+                        from_sid: prev_sid.clone(),
+                        to_sid: cur_sid.clone(),
+                        walk_m: *walk_m,
+                        walk_sec: *walk_sec,
+                        is_sky: *is_off,
+                    });
+                    cur_sid = prev_sid.clone();
+                    cur_r = *round;
+                }
+                Parent::Ride { board_sid, tid, b_idx, a_idx, ride_sec, hw, prev_round } => {
+                    steps.push(Step::Ride {
+                        board_sid: board_sid.clone(),
+                        alight_sid: cur_sid.clone(),
+                        tid: tid.clone(),
+                        b_idx: *b_idx,
+                        a_idx: *a_idx,
+                        ride_sec: *ride_sec,
+                        hw: *hw,
+                    });
+                    cur_sid = board_sid.clone();
+                    cur_r = *prev_round;
+                }
+            }
+        }
+        steps.reverse();
+
+        let mut extra_wm = 0;
+        let mut extra_ws = 0;
+        while let Some(Step::Walk { walk_m, walk_sec, .. }) = steps.last() {
+            extra_wm += *walk_m;
+            extra_ws += *walk_sec;
+            steps.pop();
+        }
+        if steps.is_empty() {
+            return None;
+        }
+
+        let mut legs: Vec<RouteLeg> = Vec::new();
+        let mut leg_sids: Vec<(String, String)> = Vec::new();
+        let mut leg_dists: Vec<f64> = Vec::new();
+        let mut transfers_detail: Vec<TransferDetail> = Vec::new();
+        let mut pending_walk: Option<(String, String, i32, i32, bool)> = None;
+        let mut total_sec = start_ws + dest_seed.walk_sec + extra_ws;
+
+        for st in steps {
+            match st {
+                Step::Walk { from_sid, to_sid, walk_m, walk_sec, is_sky } => {
+                    if !legs.is_empty() {
+                        pending_walk = Some((from_sid, to_sid, walk_m, walk_sec, is_sky));
+                    }
+                }
+                Step::Ride { board_sid, alight_sid, tid, b_idx, a_idx, ride_sec, hw } => {
+                    let trip = &self.trips[&tid];
+                    let route = &self.routes[&trip.route_id];
+                    let bs = &self.stops[&board_sid];
+                    let as_ = &self.stops[&alight_sid];
+                    if let Some(prev_leg) = legs.last() {
+                        let prev_alight_sid = &leg_sids.last().unwrap().1;
+                        let is_mikro = prev_leg.category == "Mikrotrans" || route.category == "Mikrotrans";
+                        if let Some((f_sid, t_sid, wm, ws, is_sky)) = pending_walk.take() {
+                            let fs = &self.stops[&f_sid];
+                            let ts = &self.stops[&t_sid];
+                            let (ttype, note) = if is_sky && prev_leg.mode == "tj" && route.mode == "tj" && !is_mikro {
+                                ("skybridge_brt", "no tap-out")
+                            } else if is_sky {
+                                ("intermodal_skybridge", "tap out & tap in")
+                            } else {
+                                ("street_walk", "tap out & tap in")
+                            };
+                            transfers_detail.push(TransferDetail {
+                                after_leg: legs.len(),
+                                from_stop: fs.name.clone(),
+                                to_stop: ts.name.clone(),
+                                from_stop_type: stop_type_label(&fs.mode, fs.is_brt).to_string(),
+                                to_stop_type: stop_type_label(&ts.mode, ts.is_brt).to_string(),
+                                walk_m: wm,
+                                walk_min: ((ws as f64) / 60.0).round().max(1.0) as i32,
+                                transfer_type: ttype.to_string(),
+                                tap_note: note.to_string(),
+                                from_coord: [fs.lon, fs.lat],
+                                to_coord: [ts.lon, ts.lat],
+                            });
+                            total_sec += ws;
+                        } else {
+                            let is_tapout = TAPOUT_TERMINAL_NAMES.contains(&bs.norm.as_str());
+                            let (ttype, note) = if prev_leg.mode == route.mode
+                                && (route.mode == "krl" || route.mode == "lrt_jb")
+                                && prev_alight_sid == &board_sid
+                            {
+                                ("in_station_rail", "change platform inside station, no tap-out")
+                            } else if prev_leg.mode == "tj"
+                                && route.mode == "tj"
+                                && bs.is_brt
+                                && !is_tapout
+                                && !is_mikro
+                                && prev_alight_sid == &board_sid
+                            {
+                                ("in_station_brt", "stay inside halte, no tap-out")
+                            } else if is_tapout {
+                                ("same_stop_street", "tap out & tap in again")
+                            } else {
+                                ("same_stop_street", "re-board at same stop, tap card")
+                            };
+                            transfers_detail.push(TransferDetail {
+                                after_leg: legs.len(),
+                                from_stop: prev_leg.alight_stop.clone(),
+                                to_stop: bs.name.clone(),
+                                from_stop_type: prev_leg.alight_stop_type.clone(),
+                                to_stop_type: stop_type_label(&bs.mode, bs.is_brt).to_string(),
+                                walk_m: 0,
+                                walk_min: 0,
+                                transfer_type: ttype.to_string(),
+                                tap_note: note.to_string(),
+                                from_coord: [bs.lon, bs.lat],
+                                to_coord: [bs.lon, bs.lat],
+                            });
+                        }
+                    }
+
+                    let dist_km = haversine_m(bs.lat, bs.lon, as_.lat, as_.lon) * 1.15 / 1000.0;
+                    let coords = self.slice_trip_shape(&tid, b_idx, a_idx);
+                    legs.push(RouteLeg {
+                        route: route.short_name.clone(),
+                        route_name: route.long_name.clone(),
+                        category: route.category.clone(),
+                        mode: route.mode.clone(),
+                        color: route.color.clone(),
+                        headsign: trip.headsign.clone(),
+                        board_stop: bs.name.clone(),
+                        alight_stop: as_.name.clone(),
+                        board_stop_type: stop_type_label(&bs.mode, bs.is_brt).to_string(),
+                        alight_stop_type: stop_type_label(&as_.mode, as_.is_brt).to_string(),
+                        num_stops: a_idx.saturating_sub(b_idx).max(1),
+                        est_ride_min: ((ride_sec as f64) / 60.0).round().max(1.0) as i32,
+                        fare_idr: route.fare_idr,
+                        coords,
+                        board_coord: [bs.lon, bs.lat],
+                        alight_coord: [as_.lon, as_.lat],
+                    });
+                    leg_sids.push((board_sid, alight_sid));
+                    leg_dists.push(dist_km);
+                    total_sec += ride_sec + (hw / 2).min(600);
+                }
+            }
+        }
+        if legs.is_empty() {
+            return None;
+        }
+
+        // Group same-gate legs for exact per-mode & multi-tap fare calculation
+        let mut groups: Vec<Vec<usize>> = vec![vec![0]];
+        for i in 1..legs.len() {
+            let tt = transfers_detail[i - 1].transfer_type.as_str();
+            if matches!(tt, "in_station_brt" | "skybridge_brt" | "in_station_rail") {
+                groups.last_mut().unwrap().push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        let mut group_fares: Vec<(&str, i64)> = Vec::new();
+        for grp in &groups {
+            let gmode = legs[grp[0]].mode.as_str();
+            let f = if gmode == "tj" {
+                grp.iter().map(|&idx| legs[idx].fare_idr).max().unwrap_or(3500)
+            } else {
+                let stops: usize = grp.iter().map(|&idx| legs[idx].num_stops).sum();
+                let km: f64 = grp.iter().map(|&idx| leg_dists[idx]).sum();
+                estimate_rail_fare(gmode, stops, km)
+            };
+            group_fares.push((gmode, f));
+        }
+        let est_fare: i64 = group_fares.iter().map(|(_, f)| *f).sum();
+        let modes_used: HashSet<&str> = legs.iter().map(|l| l.mode.as_str()).collect();
+        let mut notes = Vec::new();
+        let paid_taps = group_fares.iter().filter(|(_, f)| *f > 0).count();
+        if modes_used.len() == 1 && modes_used.contains("tj") && est_fare >= 7000 {
+            notes.push(format!("Regular e-money ~Rp {} ({} taps); Rp 3.500-5.000 via JakLingko (within 3h).", est_fare, paid_taps));
+        } else if ["tj", "mrt", "lrt_j"].iter().filter(|m| modes_used.contains(**m)).count() >= 2 {
+            let jl: i64 = group_fares.iter().filter(|(m, _)| matches!(*m, "tj" | "mrt" | "lrt_j")).map(|(_, f)| *f).sum();
+            if jl > 10000 {
+                notes.push(format!("TJ+MRT/LRT Jakarta capped at Rp 10,000 via JakLingko (within 3h)."));
+            }
+        }
+        if modes_used.contains("ka_bandara") {
+            notes.push("KA Bandara uses separate Rp 70,000 airport rail ticket.".to_string());
+        }
+        if legs.iter().any(|l| l.category == "Mikrotrans") {
+            notes.push("Mikrotrans (JAK) Rp 0 (tap card required).".to_string());
+        }
+
+        let start_st = &self.stops[&start_sid];
+        let walk_start = if start_wm > 30 || (orig_matched.is_some() && orig_matched != Some(start_sid.as_str()) && start_wm > 0) {
+            Some(WalkSegment {
+                label: "Walk to stop".to_string(),
+                stop_name: start_st.name.clone(),
+                stop_type: stop_type_label(&start_st.mode, start_st.is_brt).to_string(),
+                walk_m: start_wm,
+                walk_min: ((start_ws as f64) / 60.0).round().max(1.0) as i32,
+                from_coord: orig_coord,
+                to_coord: [start_st.lon, start_st.lat],
+            })
+        } else {
+            None
+        };
+
+        let final_sid = &leg_sids.last().unwrap().1;
+        let final_st = &self.stops[final_sid];
+        let final_wm = dest_seed.walk_m + extra_wm;
+        let final_ws = dest_seed.walk_sec + extra_ws;
+        let walk_end = if final_wm > 30 || (dest_matched.is_some() && dest_matched != Some(final_sid.as_str()) && final_wm > 0) {
+            Some(WalkSegment {
+                label: "Walk to destination".to_string(),
+                stop_name: final_st.name.clone(),
+                stop_type: stop_type_label(&final_st.mode, final_st.is_brt).to_string(),
+                walk_m: final_wm,
+                walk_min: ((final_ws as f64) / 60.0).round().max(1.0) as i32,
+                from_coord: [final_st.lon, final_st.lat],
+                to_coord: dest_coord,
+            })
+        } else {
+            None
+        };
+
+        Some(RouteOption {
+            option: 1,
+            transfers: legs.len().saturating_sub(1),
+            est_total_min: ((total_sec as f64) / 60.0).round().max(1.0) as i32,
+            est_fare_idr: est_fare,
+            fare_note: if notes.is_empty() { None } else { Some(notes.join(" ")) },
+            walk_start,
+            legs,
+            transfers_detail,
+            walk_end,
+        })
+    }
+
+    pub fn find_route(&self, origin: &str, destination: &str, opts: &RouteQueryOptions) -> RouteResponse {
+        let t0 = Instant::now();
+        let (query_sec, query_hhmm) = parse_time_str(opts.time_str.as_deref());
+        let (orig_name, orig_coord, orig_matched, orig_seed_list) = match self.resolve_place(origin) {
+            Ok(v) => v,
+            Err(cands) => {
+                return RouteResponse {
+                    status: "not_found".to_string(),
+                    origin: origin.to_string(),
+                    destination: destination.to_string(),
+                    origin_coord: [106.827, -6.195],
+                    destination_coord: [106.827, -6.195],
+                    query_time: query_hhmm,
+                    warning: Some(format!("Origin '{}' not found.", origin)),
+                    candidates: cands,
+                    options: vec![],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                }
+            }
+        };
+        let (dest_name, dest_coord, dest_matched, dest_seed_list) = match self.resolve_place(destination) {
+            Ok(v) => v,
+            Err(cands) => {
+                return RouteResponse {
+                    status: "not_found".to_string(),
+                    origin: orig_name,
+                    destination: destination.to_string(),
+                    origin_coord: orig_coord,
+                    destination_coord: orig_coord,
+                    query_time: query_hhmm,
+                    warning: Some(format!("Destination '{}' not found.", destination)),
+                    candidates: cands,
+                    options: vec![],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                }
+            }
+        };
+
+        let orig_seeds: HashMap<String, SeedStop> = orig_seed_list.into_iter().map(|s| (s.stop_id.clone(), s)).collect();
+        let dest_seeds: HashMap<String, SeedStop> = dest_seed_list.into_iter().map(|s| (s.stop_id.clone(), s)).collect();
+
+        let mut avoid_m: HashSet<String> = HashSet::new();
+        for m in &opts.avoid_modes {
+            match m.to_lowercase().as_str() {
+                "rail" => {
+                    for x in ["mrt", "lrt_j", "lrt_jb", "krl", "ka_bandara"] {
+                        avoid_m.insert(x.to_string());
+                    }
+                }
+                "lrt" => {
+                    avoid_m.insert("lrt_j".to_string());
+                    avoid_m.insert("lrt_jb".to_string());
+                }
+                other => {
+                    avoid_m.insert(other.to_string());
+                }
+            }
+        }
+
+        let (dow, _, _) = current_wib_dow_and_sec();
+        let day_bit = 1i32 << dow;
+        // Routes that have normal daily (SH) service shouldn't show Sunday Car Free Day (HM)
+        // diversions after 10:00 WIB on Sundays either.
+        let routes_with_sh: HashSet<&String> = self
+            .trips
+            .values()
+            .filter(|t| t.service_id == "SH")
+            .map(|t| &t.route_id)
+            .collect();
+
+        let mut active_trips: HashMap<String, i32> = HashMap::new();
+        for (tid, trip) in &self.trips {
+            if !self.trip_stops.contains_key(tid) {
+                continue;
+            }
+            let mask = *self.calendar.get(&trip.service_id).unwrap_or(&0);
+            if (mask & day_bit) == 0 {
+                continue;
+            }
+            if trip.service_id == "HM" && query_sec >= 10 * 3600 && routes_with_sh.contains(&trip.route_id) {
+                continue;
+            }
+            let route = &self.routes[&trip.route_id];
+            if opts.brt_only && route.category != "BRT" {
+                continue;
+            }
+            if avoid_m.contains(&route.mode) || (avoid_m.contains("mikrotrans") && route.category == "Mikrotrans") {
+                continue;
+            }
+            if let Some(freqs) = self.trip_freqs.get(tid) {
+                if let Some(hw) = freqs.iter().filter(|(s, e, _)| *s <= query_sec && query_sec < *e).map(|(_, _, hw)| *hw).min() {
+                    active_trips.insert(tid.clone(), hw);
+                }
+            }
+        }
+
+        let max_tr = if opts.max_transfers > 0 { opts.max_transfers } else { 3 };
+        let soft_av: HashSet<String> = opts.avoid_routes.iter().map(|s| s.to_lowercase()).collect();
+
+        let mut all_cands = self.run_raptor_pass(
+            &orig_seeds,
+            &dest_seeds,
+            &active_trips,
+            max_tr,
+            false,
+            &soft_av,
+            orig_coord,
+            dest_coord,
+            orig_matched.as_deref(),
+            dest_matched.as_deref(),
+        );
+        if !opts.brt_only {
+            all_cands.extend(self.run_raptor_pass(
+                &orig_seeds,
+                &dest_seeds,
+                &active_trips,
+                max_tr,
+                true,
+                &soft_av,
+                orig_coord,
+                dest_coord,
+                orig_matched.as_deref(),
+                dest_matched.as_deref(),
+            ));
+        }
+
+        // Outer-suburb / regional hub fallback: expand radius progressively (1.8 km -> 6.5 km)
+        for radius_m in [1800.0, 6500.0] {
+            if !all_cands.is_empty() {
+                break;
+            }
+            let wide_orig = self.seeds_around_wide(orig_coord[1], orig_coord[0], radius_m);
+            let wide_dest = self.seeds_around_wide(dest_coord[1], dest_coord[0], radius_m);
+            if !wide_orig.is_empty() && !wide_dest.is_empty() {
+                all_cands.extend(self.run_raptor_pass(
+                    &wide_orig,
+                    &wide_dest,
+                    &active_trips,
+                    max_tr,
+                    false,
+                    &soft_av,
+                    orig_coord,
+                    dest_coord,
+                    orig_matched.as_deref(),
+                    dest_matched.as_deref(),
+                ));
+            }
+        }
+
+        let excl: HashSet<Vec<String>> = opts
+            .exclude_combos
+            .iter()
+            .map(|c| c.iter().map(|s| s.to_lowercase()).collect())
+            .collect();
+
+        let mut by_sig: HashMap<Vec<(String, String, String)>, (f64, RouteOption)> = HashMap::new();
+        let best_raw_min = all_cands
+            .iter()
+            .map(|(_, j)| j.est_total_min)
+            .min()
+            .unwrap_or(60);
+        let max_sane_min = ((best_raw_min as f64) * 1.65).max(best_raw_min as f64 + 45.0) as i32;
+
+        for (_, j) in all_cands {
+            // Reject nonsensical detours (>1.65x fastest or >+45 min over fastest)
+            if j.est_total_min > max_sane_min && by_sig.len() >= 2 {
+                continue;
+            }
+            let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
+            let extra_fare_units = ((j.est_fare_idr - 3500).max(0) as f64) / 3500.0;
+            let sc = if opts.preference == "cheapest" {
+                j.est_fare_idr as f64 * 0.03 + j.est_total_min as f64 * 0.5 + j.transfers as f64 * 6.0 + overlap_pen * 0.5
+            } else {
+                j.est_total_min as f64 + j.transfers as f64 * 10.0 + extra_fare_units * 10.0 + overlap_pen
+            };
+            let sig: Vec<(String, String, String)> = j.legs.iter().map(|l| (l.route.clone(), l.board_stop.clone(), l.alight_stop.clone())).collect();
+            if by_sig.get(&sig).map(|(p, _)| sc < *p).unwrap_or(true) {
+                by_sig.insert(sig, (sc, j));
+            }
+        }
+
+        let mut ranked: Vec<(f64, RouteOption)> = by_sig.into_values().collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut chosen: Vec<RouteOption> = Vec::new();
+        let mut used_combos: HashSet<Vec<String>> = HashSet::new();
+        for (_, j) in &ranked {
+            let combo: Vec<String> = j.legs.iter().map(|l| l.route.to_lowercase()).collect();
+            if excl.contains(&combo) {
+                continue;
+            }
+            if used_combos.contains(&combo) && !chosen.is_empty() {
+                continue;
+            }
+            used_combos.insert(combo);
+            chosen.push(j.clone());
+            if chosen.len() >= 3 {
+                break;
+            }
+        }
+        if chosen.is_empty() {
+            for (_, j) in ranked.into_iter().take(3) {
+                chosen.push(j);
+            }
+        }
+        for (i, o) in chosen.iter_mut().enumerate() {
+            o.option = i + 1;
+        }
+
+        RouteResponse {
+            status: if chosen.is_empty() { "no_route" } else { "ok" }.to_string(),
+            origin: orig_name,
+            destination: dest_name,
+            origin_coord: orig_coord,
+            destination_coord: dest_coord,
+            query_time: query_hhmm,
+            warning: None,
+            candidates: vec![],
+            options: chosen,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+}

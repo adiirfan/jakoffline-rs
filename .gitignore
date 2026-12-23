@@ -1,0 +1,43 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Release / distribution bundles
+/dist/
+/data/
+*.apk
+*.ipa
+*.gguf
+*.pmtiles
+*.db
+*.db-wal
+*.db-shm
+
+# Android build & generated native/asset binaries
+/android/build/
+/android/app/build/
+/android/.gradle/
+/android/local.properties
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/
+
+# Third-party compiled llama.cpp / OpenCL / Vulkan build artifacts
+/third_party/llama-build-*/
+/third_party/opencl-dl-lib/
+/third_party/vk-headers/
+*.a
+*.so
+*.dylib
+*.o
+
+# Python training scripts cache
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

@@ -1,0 +1,21 @@
+[package]
+name = "jak-android"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "jakoffline"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+holo-glass-platform = { git = "https://github.com/holo-collab/holo-glass", rev = "69158b1af73c0444ff8d19766661f3248226a493", features = ["wgpu"] }
+jak-router = { path = "../router" }
+jak-map = { path = "../map" }
+jak-ui = { path = "../ui" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+ndk-sys = "0.6"
+jni = "0.21"
+log = "0.4"
+android_logger = "0.15"

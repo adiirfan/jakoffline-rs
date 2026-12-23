@@ -1,0 +1,885 @@
+//! Local 100% offline Jakarta transit AI assistant:
+//! - Priority 1: In-process fine-tuned Qwen3.5-0.8B GGUF via embedded static llama.cpp (Vulkan / Metal / BLAS / CPU)
+//! - Priority 2: Local OpenAI-compatible llama-server HTTP endpoint (if configured)
+//! - Priority 3: Fast pure-Rust natural-language fallback
+
+pub mod llama_ffi;
+
+use jak_router::{RouteQueryOptions, RouteResponse, TransitRouter};
+use llama_ffi::EmbeddedLlm;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Instant;
+
+const SYSTEM_PROMPT: &str = "You are an offline Jakarta transit guide (TransJakarta, Mikrotrans, MRT, LRT, KRL, KA Bandara). Always call find_route before answering. Keep exact stop names/qualifiers and prior origin/destination on follow-ups.";
+
+const TOOLS_BLOCK: &str = r#"# Tools
+
+You have access to the following functions:
+
+<tools>
+{"type":"function","function":{"name":"find_route","description":"Find Jakarta transit routes.","parameters":{"type":"object","properties":{"origin":{"type":"string"},"destination":{"type":"string"},"time":{"type":"string"},"brt_only":{"type":"boolean"}},"required":["origin","destination"]}}}
+</tools>
+
+Reply ONLY in this XML format:
+<tool_call>
+<function=find_route>
+<parameter=origin>
+value
+</parameter>
+<parameter=destination>
+value
+</parameter>
+</function>
+</tool_call>"#;
+
+/// Explicit UI filter flags synchronized between UI pills and the assistant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteFilters {
+    pub cheaper: bool,
+    pub bus_only: bool,
+    pub reversed: bool,
+    pub alt_step: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssistantTurn {
+    pub user: String,
+    pub reply: String,
+    pub route: Option<RouteResponse>,
+    pub engine: String,
+    pub llm_ms: f64,
+    pub filters: RouteFilters,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct HistoryPair {
+    user: String,
+    origin: String,
+    destination: String,
+    summary: String,
+}
+
+pub struct LocalAssistant {
+    pub llama_url: Option<String>,
+    pub model_path: Option<PathBuf>,
+    embedded: Option<EmbeddedLlm>,
+    load_attempted: bool,
+    pub base_origin: Option<String>,
+    pub base_destination: Option<String>,
+    pub last_origin: Option<String>,
+    pub last_destination: Option<String>,
+    pub gps_origin: Option<String>,
+    pub pending_destination: Option<String>,
+    pub filters: RouteFilters,
+    pub shown_combos: Vec<Vec<String>>,
+    history: Vec<HistoryPair>,
+}
+
+impl LocalAssistant {
+    pub fn new(llama_url: Option<String>) -> Self {
+        Self::with_model(None, llama_url)
+    }
+
+    pub fn with_model(model_path: Option<PathBuf>, llama_url: Option<String>) -> Self {
+        Self {
+            llama_url,
+            model_path,
+            embedded: None,
+            load_attempted: false,
+            base_origin: None,
+            base_destination: None,
+            last_origin: None,
+            last_destination: None,
+            gps_origin: None,
+            pending_destination: None,
+            filters: RouteFilters::default(),
+            shown_combos: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn ensure_loaded(&mut self) -> bool {
+        if self.embedded.is_some() {
+            return true;
+        }
+        if self.load_attempted {
+            return false;
+        }
+        self.load_attempted = true;
+        let Some(path) = &self.model_path else {
+            return false;
+        };
+        let threads = if cfg!(target_os = "android") {
+            4
+        } else {
+            let max_threads = if cfg!(target_os = "ios") { 4 } else { 6 };
+            std::thread::available_parallelism()
+                .map(|n| (n.get() as i32).clamp(2, max_threads))
+                .unwrap_or(4)
+        };
+        let t0 = Instant::now();
+        match EmbeddedLlm::load(path, 2048, threads) {
+            Ok(mut llm) => {
+                // Pre-warm the static 179-token system+tools prefix off-thread right after load
+                // so even Turn 1 gets a 100% prefix cache hit!
+                let static_prefix = format!("<|im_start|>system\n{TOOLS_BLOCK}\n\n{SYSTEM_PROMPT}");
+                let _ = llm.warmup_prefix(&static_prefix);
+                eprintln!(
+                    "[jak-llm] Loaded on-device GGUF {} on {} in {:.0} ms ({} threads, prefix warmed)",
+                    llm.model_name,
+                    llm.backend_name,
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    threads
+                );
+                self.embedded = Some(llm);
+                true
+            }
+            Err(e) => {
+                eprintln!("[jak-llm] Embedded GGUF load skipped: {e}");
+                false
+            }
+        }
+    }
+
+    pub fn engine_badge(&self) -> String {
+        if let Some(llm) = &self.embedded {
+            format!("Qwen3.5-0.8B • {}", llm.backend_name)
+        } else if !self.load_attempted
+            && self.model_path.as_ref().is_some_and(|p| p.is_file())
+            && EmbeddedLlm::compiled_in()
+        {
+            "Qwen3.5-0.8B • Loading".to_string()
+        } else if self.llama_url.is_some() {
+            "Qwen3.5-0.8B • Local".to_string()
+        } else {
+            "Offline Router".to_string()
+        }
+    }
+
+    /// Silently sync pre-query filter preferences (Cheaper / Bus Only) before a route exists.
+    pub fn sync_filters(&mut self, new_filters: RouteFilters) {
+        self.filters = new_filters;
+    }
+
+    pub fn reset_conversation(&mut self) {
+        self.base_origin = None;
+        self.base_destination = None;
+        self.last_origin = None;
+        self.last_destination = None;
+        self.pending_destination = None;
+        self.filters = RouteFilters::default();
+        self.shown_combos.clear();
+        self.history.clear();
+    }
+
+    /// Re-run the current route with explicit UI filter toggles (Cheaper / Bus Only / Reverse / Other Route).
+    pub fn apply_filters(&mut self, router: &TransitRouter, new_filters: RouteFilters, label: &str) -> AssistantTurn {
+        let (Some(bo), Some(bd)) = (self.base_origin.clone(), self.base_destination.clone()) else {
+            self.filters = new_filters;
+            return AssistantTurn {
+                user: label.to_string(),
+                reply: "Ask for a route first (e.g. \"dari Halte Layur ke PIK 2\"), and I'll apply your active filters.".to_string(),
+                route: None,
+                engine: "Filter".to_string(),
+                llm_ms: 0.0,
+                filters: self.filters.clone(),
+            };
+        };
+
+        let reset_alts = new_filters.alt_step == 0
+            || new_filters.cheaper != self.filters.cheaper
+            || new_filters.bus_only != self.filters.bus_only
+            || new_filters.reversed != self.filters.reversed;
+        if reset_alts {
+            self.shown_combos.clear();
+        }
+        self.filters = new_filters;
+
+        let (orig, dest) = if self.filters.reversed { (bd, bo) } else { (bo, bd) };
+        let opts = self.build_query_options(None);
+        let res = router.find_route(&orig, &dest, &opts);
+        self.record_shown(&res);
+        self.last_origin = Some(res.origin.clone());
+        self.last_destination = Some(res.destination.clone());
+
+        let reply = format_detailed_reply(&res, false, &self.filters);
+        AssistantTurn {
+            user: label.to_string(),
+            reply,
+            route: Some(res),
+            engine: "RAPTOR".to_string(),
+            llm_ms: 0.0,
+            filters: self.filters.clone(),
+        }
+    }
+
+    fn build_query_options(&self, time_str: Option<&str>) -> RouteQueryOptions {
+        let mut opts = RouteQueryOptions {
+            time_str: time_str.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        if self.filters.cheaper {
+            opts.preference = "cheapest".to_string();
+        } else if self.filters.alt_step > 0 {
+            opts.preference = "alternative".to_string();
+        }
+        if self.filters.bus_only {
+            opts.avoid_modes.push("rail".to_string());
+        }
+        if self.filters.alt_step > 0 && !self.shown_combos.is_empty() {
+            opts.exclude_combos = self.shown_combos.clone();
+            // Only softly avoid NON-bottleneck routes (never avoid a route that appears in ALL shown combos,
+            // e.g. T31 into PIK 2, otherwise RAPTOR is forced into absurd detours!)
+            let mut route_counts: HashMap<String, usize> = HashMap::new();
+            for combo in &self.shown_combos {
+                let uniq: HashSet<&String> = combo.iter().collect();
+                for r in uniq {
+                    *route_counts.entry(r.clone()).or_insert(0) += 1;
+                }
+            }
+            let total_combos = self.shown_combos.len();
+            // Avoid non-bottleneck routes from the first/primary shown combo
+            if let Some(first_combo) = self.shown_combos.first() {
+                for r in first_combo {
+                    let c = route_counts.get(r).copied().unwrap_or(0);
+                    if total_combos == 1 || c < total_combos {
+                        // Also never penalize airport/unique terminal trunk lines if they're the last leg of a 2+ combo
+                        if !opts.avoid_routes.contains(r) {
+                            opts.avoid_routes.push(r.clone());
+                        }
+                    }
+                }
+            }
+            // If only 1 combo shown so far and it has >=2 legs, don't penalize the final feeder/trunk leg
+            // (often the sole route serving the destination like T31/SH1)
+            if total_combos == 1 && opts.avoid_routes.len() >= 2 {
+                opts.avoid_routes.pop();
+            }
+        }
+        opts
+    }
+
+    fn record_shown(&mut self, res: &RouteResponse) {
+        if res.status != "ok" {
+            return;
+        }
+        // Only record Option 1 (the primary displayed route) when cycling alternatives,
+        // so Option 2 and 3 remain discoverable on the next Alt click if needed, OR record top 2.
+        if let Some(o) = res.options.first() {
+            let combo: Vec<String> = o.legs.iter().map(|l| l.route.clone()).collect();
+            if !self.shown_combos.contains(&combo) {
+                self.shown_combos.push(combo);
+            }
+        }
+    }
+
+    pub fn ask(&mut self, router: &TransitRouter, user_text: &str) -> AssistantTurn {
+        let trimmed = user_text.trim();
+        let lower = trimmed.to_lowercase();
+        let is_id = looks_indonesian(trimmed);
+
+        let is_alt = ["other route", "another route", "alternative", "longer", "rute lain", "jalur lain", "alternatif", "cara lain"]
+            .iter()
+            .any(|k| lower.contains(k));
+        let is_cheap = ["cheaper", "cheapest", "termurah", "paling murah", "lebih murah", "hemat"]
+            .iter()
+            .any(|k| lower.contains(k));
+        let is_bus_only = ["bus only", "tj only", "tj aja", "bus aja", "no train", "tanpa kereta", "tanpa krl", "brt aja"]
+            .iter()
+            .any(|k| lower.contains(k));
+        let is_reverse = ["going back", "go back", "pulang", "balik", "reverse"]
+            .iter()
+            .any(|k| lower.contains(k));
+
+        let is_short_followup = (is_alt || is_cheap || is_bus_only || is_reverse) && trimmed.split_whitespace().count() <= 4;
+
+        if is_short_followup {
+            let mut next_f = self.filters.clone();
+            if is_alt {
+                next_f.alt_step = (next_f.alt_step + 1) % 4;
+            }
+            if is_cheap {
+                next_f.cheaper = !next_f.cheaper;
+                next_f.alt_step = 0;
+            }
+            if is_bus_only {
+                next_f.bus_only = !next_f.bus_only;
+                next_f.alt_step = 0;
+            }
+            if is_reverse {
+                next_f.reversed = !next_f.reversed;
+                next_f.alt_step = 0;
+            }
+            return self.apply_filters(router, next_f, trimmed);
+        }
+
+        // If we previously asked "Where are you starting from to go to X?", let a short origin reply complete it!
+        if let Some(pd) = self.pending_destination.clone() {
+            let has_dest_kw = [" ke ", " to ", "mau ke ", "going to ", "->", "→"]
+                .iter()
+                .any(|k| lower.contains(k));
+            if !has_dest_kw && trimmed.len() <= 60 {
+                let mut cand_orig = trimmed.trim().to_string();
+                for pref in ["dari ", "from ", "di ", "aku di ", "gua di ", "gue di ", "saya di ", "i am at ", "i'm at ", "at "] {
+                    if cand_orig.to_lowercase().starts_with(pref) {
+                        cand_orig = cand_orig[pref.len()..].trim().to_string();
+                        break;
+                    }
+                }
+                if !is_placeholder_place(&cand_orig) {
+                    self.pending_destination = None;
+                    let opts = self.build_query_options(None);
+                    let res = router.find_route(&cand_orig, &pd, &opts);
+                    if res.status == "ok" {
+                        self.base_origin = Some(res.origin.clone());
+                        self.base_destination = Some(res.destination.clone());
+                        self.last_origin = Some(res.origin.clone());
+                        self.last_destination = Some(res.destination.clone());
+                        self.record_shown(&res);
+                    }
+                    let reply = format_detailed_reply(&res, is_id, &self.filters);
+                    return AssistantTurn {
+                        user: trimmed.to_string(),
+                        reply,
+                        route: Some(res),
+                        engine: "Follow-up".to_string(),
+                        llm_ms: 0.0,
+                        filters: self.filters.clone(),
+                    };
+                }
+            }
+        }
+
+        // New or follow-up natural-language query -> run fine-tuned Qwen3.5-0.8B!
+        let mut engine = "Rule Parser".to_string();
+        let mut llm_ms = 0.0;
+        let mut time_str: Option<String> = None;
+        let mut brt_only_override = false;
+
+        let (raw_orig, raw_dest) = if let Some((o, d, time_opt, brt_only, elapsed, backend)) = self.extract_via_embedded_llm(trimmed) {
+            engine = format!("Qwen3.5-0.8B ({backend})");
+            llm_ms = elapsed;
+            time_str = time_opt;
+            brt_only_override = brt_only;
+            (o, d)
+        } else if let Some((o, d, elapsed)) = self.extract_pair_via_http_llm(trimmed) {
+            engine = "Qwen3.5-0.8B (HTTP)".to_string();
+            llm_ms = elapsed;
+            (o, d)
+        } else {
+            self.extract_pair(trimmed)
+        };
+
+        let mut orig = if is_placeholder_place(&raw_orig) { String::new() } else { raw_orig };
+        let mut dest = if is_placeholder_place(&raw_dest) { String::new() } else { raw_dest };
+        // If LLM returned placeholder(s) (e.g. "value" when no GPS/prior context), rescue origin/destination via rule extractor
+        if orig.is_empty() || dest.is_empty() {
+            let (fo, fd) = self.extract_pair(trimmed);
+            if orig.is_empty() && !is_placeholder_place(&fo) {
+                orig = fo;
+            }
+            if dest.is_empty() && !is_placeholder_place(&fd) {
+                dest = fd;
+            }
+        }
+
+        let final_orig = if orig.is_empty() {
+            self.last_origin
+                .clone()
+                .or_else(|| self.gps_origin.clone())
+                .unwrap_or_default()
+        } else {
+            orig
+        };
+        let final_dest = dest;
+
+        if final_orig.is_empty() && !final_dest.is_empty() {
+            self.pending_destination = Some(final_dest.clone());
+            let msg = if is_id {
+                format!("Mau berangkat dari mana ke {final_dest}? (GPS belum terkunci — sebutkan halte/daerah asalmu, misal \"Halte Layur\" atau \"PIK 2\")")
+            } else {
+                format!("Where are you starting from to go to {final_dest}? (No GPS lock yet — tell me your starting stop/area, e.g. \"Halte Layur\")")
+            };
+            return AssistantTurn {
+                user: trimmed.to_string(),
+                reply: msg,
+                route: None,
+                engine,
+                llm_ms,
+                filters: self.filters.clone(),
+            };
+        }
+
+        if final_orig.is_empty() || final_dest.is_empty() {
+            let msg = if is_id {
+                "Sebutkan asal dan tujuan ya, misalnya: \"dari Halte Layur ke PIK 2\" atau \"dari Blok M ke Stasiun Manggarai\"."
+            } else {
+                "Please mention both origin and destination, e.g. \"from Halte Layur to PIK 2\"."
+            };
+            return AssistantTurn {
+                user: trimmed.to_string(),
+                reply: msg.to_string(),
+                route: None,
+                engine,
+                llm_ms,
+                filters: self.filters.clone(),
+            };
+        }
+        self.pending_destination = None;
+
+        // Update filter flags if user mentioned them inline
+        if is_cheap {
+            self.filters.cheaper = true;
+        }
+        if is_bus_only {
+            self.filters.bus_only = true;
+        }
+        if is_alt {
+            self.filters.alt_step += 1;
+        } else if self.last_origin.as_deref() != Some(final_orig.as_str())
+            || self.last_destination.as_deref() != Some(final_dest.as_str())
+        {
+            self.filters.alt_step = 0;
+            self.filters.reversed = false;
+            self.shown_combos.clear();
+        }
+
+        let mut opts = self.build_query_options(time_str.as_deref());
+        if brt_only_override {
+            opts.brt_only = true;
+        }
+
+        let res = router.find_route(&final_orig, &final_dest, &opts);
+        if res.status == "ok" {
+            self.base_origin = Some(res.origin.clone());
+            self.base_destination = Some(res.destination.clone());
+            self.last_origin = Some(res.origin.clone());
+            self.last_destination = Some(res.destination.clone());
+            self.record_shown(&res);
+        }
+
+        let reply = format_detailed_reply(&res, is_id, &self.filters);
+        if res.status == "ok" {
+            self.history.push(HistoryPair {
+                user: trimmed.to_string(),
+                origin: res.origin.clone(),
+                destination: res.destination.clone(),
+                summary: reply.clone(),
+            });
+            if self.history.len() > 3 {
+                self.history.remove(0);
+            }
+        }
+
+        AssistantTurn {
+            user: trimmed.to_string(),
+            reply,
+            route: Some(res),
+            engine,
+            llm_ms,
+            filters: self.filters.clone(),
+        }
+    }
+
+    fn build_qwen35_tool_prompt(&self, user_text: &str) -> String {
+        let mut p = String::with_capacity(1536);
+        p.push_str("<|im_start|>system\n");
+        p.push_str(TOOLS_BLOCK);
+        p.push_str("\n\n");
+        p.push_str(SYSTEM_PROMPT);
+        if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+            p.push_str(&format!("\nPrior route: origin=\"{lo}\", destination=\"{ld}\"."));
+        } else if let Some(go) = &self.gps_origin {
+            p.push_str(&format!("\nUser GPS nearest stop: \"{go}\"."));
+        }
+        p.push_str("<|im_end|>\n");
+
+        p.push_str("<|im_start|>user\n");
+        p.push_str(user_text);
+        p.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        p
+    }
+
+    fn extract_via_embedded_llm(&mut self, user_text: &str) -> Option<(String, String, Option<String>, bool, f64, String)> {
+        if !self.ensure_loaded() {
+            return None;
+        }
+        let prompt = self.build_qwen35_tool_prompt(user_text);
+        let lower = user_text.to_lowercase();
+        let needs_extra_params = lower.contains("jam ")
+            || lower.contains("pukul ")
+            || lower.contains("brt")
+            || lower.contains(':')
+            || lower.contains("pagi")
+            || lower.contains("malam");
+        let mode = if needs_extra_params { 1 } else { 2 };
+        let t0 = Instant::now();
+        let llm = self.embedded.as_mut()?;
+        let backend = llm.backend_name.clone();
+        let raw = llm.complete_mode(&prompt, 96, mode).ok()?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[jak-llm] Qwen3.5-0.8B/{} ({:.1} ms) -> {}", backend, elapsed_ms, raw.replace('\n', " "));
+
+        let params = parse_qwen_tool_params(&raw)?;
+        let mut o = params.get("origin").cloned().unwrap_or_default().trim().to_string();
+        let d = params
+            .get("destination")
+            .or_else(|| params.get("place"))
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if is_placeholder_place(&o) {
+            o.clear();
+        }
+        if d.is_empty() && o.is_empty() {
+            return None;
+        }
+        if o.eq_ignore_ascii_case(&d) || o.is_empty() {
+            if let Some(po) = self.last_origin.as_ref().or(self.gps_origin.as_ref()) {
+                o = po.clone();
+            }
+        }
+        let time_opt = params.get("time").map(|s| s.trim().to_string()).filter(|s| s.contains(':'));
+        let brt_only = params
+            .get("brt_only")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Some((o, d, time_opt, brt_only, elapsed_ms, backend))
+    }
+
+    fn extract_pair_via_http_llm(&self, user_text: &str) -> Option<(String, String, f64)> {
+        let url = self.llama_url.as_ref()?;
+        let t0 = Instant::now();
+        let body = json!({
+            "messages": [
+                {"role": "system", "content": format!(
+                    "Extract origin and destination for Jakarta transit. Prior origin: {:?}, prior destination: {:?}. Call find_route.",
+                    self.last_origin, self.last_destination
+                )},
+                {"role": "user", "content": user_text}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "find_route",
+                    "description": "Find Jakarta transit route",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "origin": {"type": "string"},
+                            "destination": {"type": "string"}
+                        },
+                        "required": ["origin", "destination"]
+                    }
+                }
+            }],
+            "tool_choice": "required",
+            "temperature": 0.0,
+            "max_tokens": 96
+        });
+        let payload = serde_json::to_string(&body).ok()?;
+        let raw = ureq::post(&format!("{}/v1/chat/completions", url.trim_end_matches('/')))
+            .header("Content-Type", "application/json")
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(6)))
+            .build()
+            .send(payload.as_bytes())
+            .ok()?
+            .body_mut()
+            .read_to_string()
+            .ok()?;
+        let resp: Value = serde_json::from_str(&raw).ok()?;
+        let args_val = &resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"];
+        let args: Value = if let Some(s) = args_val.as_str() {
+            serde_json::from_str(s).ok()?
+        } else {
+            args_val.clone()
+        };
+        let o = args["origin"].as_str()?.trim().to_string();
+        let d = args["destination"].as_str()?.trim().to_string();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if o.eq_ignore_ascii_case(&d) {
+            if let Some(po) = &self.last_origin {
+                return Some((po.clone(), d, elapsed_ms));
+            }
+        }
+        Some((o, d, elapsed_ms))
+    }
+
+    fn extract_pair(&self, text: &str) -> (String, String) {
+        for sep in ["->", "→"] {
+            if let Some((a, b)) = text.split_once(sep) {
+                return (a.trim().to_string(), b.trim().to_string());
+            }
+        }
+        let lower = text.to_lowercase();
+        for (p1, p2) in [("dari ", " ke "), ("from ", " to "), ("di ", " ke "), ("di ", " mau ke ")] {
+            if let Some(i1) = lower.find(p1) {
+                let rest = &text[i1 + p1.len()..];
+                let rest_l = rest.to_lowercase();
+                if let Some(i2) = rest_l.find(p2) {
+                    let o = rest[..i2].trim().trim_end_matches(',').to_string();
+                    let d = rest[i2 + p2.len()..].trim().trim_end_matches('?').to_string();
+                    return (o, clean_trailing_q(&d));
+                }
+            }
+        }
+        for p in ["going to ", "mau ke ", "to ", "ke "] {
+            if let Some(i) = lower.find(p) {
+                let d = clean_trailing_q(text[i + p.len()..].trim().trim_end_matches('?'));
+                return (
+                    self.last_origin.clone().or_else(|| self.gps_origin.clone()).unwrap_or_default(),
+                    d,
+                );
+            }
+        }
+        (self.last_origin.clone().or_else(|| self.gps_origin.clone()).unwrap_or_default(), text.trim_end_matches('?').to_string())
+    }
+}
+
+fn parse_qwen_tool_params(raw: &str) -> Option<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let mut cursor = raw;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after = &cursor[p_start + "<parameter=".len()..];
+        let Some(gt) = after.find('>') else { break };
+        let key = after[..gt].trim().to_string();
+        let val_start = &after[gt + 1..];
+        let Some(end) = val_start.find("</parameter>") else { break };
+        let val = val_start[..end].trim().to_string();
+        map.insert(key, val);
+        cursor = &val_start[end + "</parameter>".len()..];
+    }
+    if !map.is_empty() {
+        return Some(map);
+    }
+    if let (Some(a), Some(b)) = (raw.find('{'), raw.rfind('}')) {
+        if a < b {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw[a..=b]) {
+                let args = v.get("arguments").unwrap_or(&v);
+                if let Some(obj) = args.as_object() {
+                    for (k, val) in obj {
+                        if let Some(s) = val.as_str() {
+                            map.insert(k.clone(), s.to_string());
+                        } else if let Some(b) = val.as_bool() {
+                            map.insert(k.clone(), b.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if map.is_empty() { None } else { Some(map) }
+}
+
+fn is_placeholder_place(s: &str) -> bool {
+    let t = s.trim().to_lowercase();
+    if t.is_empty() || t.len() <= 1 {
+        return true;
+    }
+    matches!(
+        t.as_str(),
+        "value"
+            | "origin"
+            | "destination"
+            | "place"
+            | "none"
+            | "null"
+            | "n/a"
+            | "na"
+            | "unknown"
+            | "unspecified"
+            | "current location"
+            | "my location"
+            | "here"
+            | "lokasi saya"
+            | "posisi saya"
+            | "disini"
+            | "di sini"
+            | "sekarang"
+            | "saya"
+            | "aku"
+            | "gua"
+            | "gue"
+            | "..."
+    )
+}
+
+fn looks_indonesian(text: &str) -> bool {
+    let l = text.to_lowercase();
+    ["dari ", " ke ", "naik ", "gimana", "kalo ", "mau ", "gua ", "aku ", "halte ", "rute lain", "termurah", "pulang"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
+fn clean_trailing_q(s: &str) -> String {
+    let mut out = s.to_string();
+    for tail in [
+        " naik apa",
+        " naik tj apa",
+        " naik busway apa",
+        " gimana",
+        " ya",
+        " dong",
+        " please",
+        " using transjakarta",
+    ] {
+        if let Some(idx) = out.to_lowercase().find(tail) {
+            out.truncate(idx);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteFilters) -> String {
+    if res.status != "ok" || res.options.is_empty() {
+        return res.warning.clone().unwrap_or_else(|| {
+            if indonesian {
+                format!("Belum ada rute aktif dari {} ke {} jam {}.", res.origin, res.destination, res.query_time)
+            } else {
+                format!("No active route from {} to {} at {}.", res.origin, res.destination, res.query_time)
+            }
+        });
+    }
+    let opt = &res.options[0];
+    let chain: Vec<&str> = opt.legs.iter().map(|l| l.route.as_str()).collect();
+    let mut tags = Vec::new();
+    if filters.cheaper { tags.push("Cheapest"); }
+    if filters.bus_only { tags.push("Bus Only"); }
+    if filters.reversed { tags.push("Reversed"); }
+    if filters.alt_step > 0 { tags.push("Alternative"); }
+    let tag_str = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" • ")) };
+
+    if indonesian {
+        let hint = if res.options.len() > 1 {
+            format!(" Pilih Opt 1–{} di bawah untuk ganti jalur di peta.", res.options.len())
+        } else {
+            String::new()
+        };
+        format!(
+            "Rute {} → {}{}: naik {} (est. ~{} menit, Rp {}, {}x transit).{}",
+            res.origin,
+            res.destination,
+            tag_str,
+            chain.join(" → "),
+            opt.est_total_min,
+            opt.est_fare_idr,
+            opt.transfers,
+            hint
+        )
+    } else {
+        let hint = if res.options.len() > 1 {
+            format!(" Tap Opt 1–{} below to switch highlights on the map.", res.options.len())
+        } else {
+            String::new()
+        };
+        format!(
+            "Route {} → {}{}: take {} (~{} min, Rp {}, {}x transfer).{}",
+            res.origin,
+            res.destination,
+            tag_str,
+            chain.join(" → "),
+            opt.est_total_min,
+            opt.est_fare_idr,
+            opt.transfers,
+            hint
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_jabodetabek_suburbs() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let mut a = LocalAssistant::new(None);
+        for q in [
+            "dari pik2 ke pamulanh",
+            "dari layur ke mangarai",
+            "dari blokm ke gondangda",
+            "dari pik2 ke lebak bulsu",
+            "dari tokyo riverside selatan ke pamulang",
+            "dari tokyo riverside selatan ke sawangan",
+            "dari tokyo riverside selatan ke sentul",
+            "dari tokyo riverside selatan ke aeon bsd",
+            "dari tokyo riverside selatan ke summarecon bekasi",
+            "dari tokyo riverside selatan ke margo city",
+            "dari tokyo riverside selatan ke pondok cabe",
+            "dari tokyo riverside selatan ke harapan indah",
+            "dari tokyo riverside selatan ke ciledug",
+            "dari halte layur ke pik 2",
+        ] {
+            let t = a.ask(&router, q);
+            let r = t.route.as_ref().unwrap();
+            let opt1 = r.options.first().map(|o| {
+                let legs: Vec<String> = o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect();
+                let we = o.walk_end.as_ref().map(|w| format!(" + {:.1}km", w.walk_m as f64 / 1000.0)).unwrap_or_default();
+                format!("{}m Rp{} | {}{}", o.est_total_min, o.est_fare_idr, legs.join(" -> "), we)
+            }).unwrap_or_else(|| format!("FAILED: {:?}", r.warning));
+            println!("{q:52} => [{}] {} -> {} | {opt1}", r.status, r.origin, r.destination);
+            assert_eq!(r.status, "ok", "failed for {q}");
+        }
+    }
+
+    #[test]
+    fn test_real_other_route_and_filters() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let mut a = LocalAssistant::new(None);
+        for pair in [
+            "dari tokyo riverside selatan ke stasiun gondangdia",
+            "dari tokyo riverside selatan ke poris plawad",
+            "dari tokyo riverside selatan ke lebak bulus",
+            "dari halte layur ke pik 2",
+            "dari pik 2 ke mangga dua",
+            "dari pik 2 ke kemang",
+        ] {
+            println!("\n=== QUERY: {pair} ===");
+            let t0 = a.ask(&router, pair);
+            print_turn("initial", &t0);
+            let mut f = t0.filters.clone();
+            f.alt_step = 1;
+            let t1 = a.apply_filters(&router, f.clone(), "Other Route #1");
+            print_turn("other #1", &t1);
+            f.alt_step = 2;
+            let t2 = a.apply_filters(&router, f.clone(), "Other Route #2");
+            print_turn("other #2", &t2);
+            let mut fc = RouteFilters::default();
+            fc.cheaper = true;
+            let tc = a.apply_filters(&router, fc, "Cheaper");
+            print_turn("cheaper", &tc);
+            let mut fb = RouteFilters::default();
+            fb.bus_only = true;
+            let tb = a.apply_filters(&router, fb, "Bus Only");
+            print_turn("bus_only", &tb);
+            let mut fr = RouteFilters::default();
+            fr.reversed = true;
+            let tr = a.apply_filters(&router, fr, "Reverse");
+            print_turn("reverse", &tr);
+        }
+    }
+
+    fn print_turn(label: &str, t: &AssistantTurn) {
+        println!("  [{label}] {}", t.reply);
+        if let Some(r) = &t.route {
+            for (i, o) in r.options.iter().enumerate() {
+                let legs: Vec<String> = o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect();
+                println!("    Opt {}: {} min | Rp {} | {}x | {}", i + 1, o.est_total_min, o.est_fare_idr, o.transfers, legs.join(" -> "));
+            }
+        }
+    }
+}

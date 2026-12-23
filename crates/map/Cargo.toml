@@ -1,0 +1,9 @@
+[package]
+name = "jak-map"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+flate2.workspace = true
+tiny-skia.workspace = true
+jak-router = { path = "../router" }

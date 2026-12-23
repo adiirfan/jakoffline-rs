@@ -1,0 +1,13 @@
+[package]
+name = "jak-ui"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+holo-glass.workspace = true
+holo-glass-draw.workspace = true
+holo-glass-platform.workspace = true
+jak-router = { path = "../router" }
+jak-map = { path = "../map" }
+jak-llm = { path = "../llm" }
+wgpu.workspace = true

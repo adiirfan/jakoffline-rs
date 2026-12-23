@@ -1,0 +1,18 @@
+[package]
+name = "jak-desktop"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "jak-desktop"
+path = "src/main.rs"
+
+[dependencies]
+holo-glass-platform.workspace = true
+jak-router = { path = "../router" }
+jak-map = { path = "../map" }
+jak-ui = { path = "../ui" }
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+image.workspace = true

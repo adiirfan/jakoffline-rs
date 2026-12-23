@@ -1,0 +1,27 @@
+[package]
+name = "jak-ios"
+version.workspace = true
+edition.workspace = true
+description = "JakOffline on iOS: wgpu Metal + holo-glass + offline CoreLocation GPS + local GTFS RAPTOR"
+
+[[bin]]
+name = "jak-ios"
+path = "src/main.rs"
+
+[dependencies]
+jak-router = { path = "../router" }
+jak-map = { path = "../map" }
+jak-llm = { path = "../llm" }
+jak-ui = { path = "../ui" }
+holo-glass-draw = { workspace = true }
+holo-glass-platform = { workspace = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+pollster = "0.4"
+objc2 = "0.6"
+block2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-ui-kit = "0.3"
+objc2-quartz-core = "0.3"
