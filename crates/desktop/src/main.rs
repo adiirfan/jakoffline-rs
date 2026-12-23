@@ -25,7 +25,20 @@ struct CliArgs {
     shot: Option<PathBuf>,
     query: Option<String>,
     gps: Option<(f64, f64)>,
-    walk: bool,
+    storage_dir: Option<PathBuf>,
+    guide: bool,
+}
+
+fn default_desktop_storage_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("jakoffline");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/jakoffline");
+    }
+    PathBuf::from(".jakoffline-data")
 }
 
 fn parse_args() -> CliArgs {
@@ -42,7 +55,8 @@ fn parse_args() -> CliArgs {
         shot: None,
         query: None,
         gps: None,
-        walk: false,
+        storage_dir: None,
+        guide: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -69,7 +83,8 @@ fn parse_args() -> CliArgs {
                     }
                 }
             },
-            "--walk" => out.walk = true,
+            "--storage-dir" => if let Some(v) = args.next() { out.storage_dir = Some(PathBuf::from(v)); },
+            "--guide" | "--walk" => out.guide = true,
             _ => {}
         }
     }
@@ -110,14 +125,17 @@ fn run_headless_shot(args: &CliArgs, shot_path: &PathBuf) -> Result<(), String> 
         args.llama_url.clone(),
         args.theme,
     )?;
+    if let Some(sd) = &args.storage_dir {
+        app.set_storage_dir(sd.clone());
+    }
     if let Some((lat, lon)) = args.gps {
         app.set_gps(lat, lon);
     }
     if let Some(q) = &args.query {
         app.run_query_sync(q);
     }
-    if args.walk {
-        app.start_walk_navigation();
+    if args.guide {
+        app.save_and_guide_current_route();
         for (txt, is_id) in app.take_speech() {
             println!("[jak-voice {}] {}", if is_id { "id-ID" } else { "en-US" }, txt);
         }
@@ -195,14 +213,15 @@ impl ApplicationHandler for DesktopRunner {
             self.args.theme,
         )
         .expect("init JakApp");
+        app.set_storage_dir(self.args.storage_dir.clone().unwrap_or_else(default_desktop_storage_dir));
         if let Some((lat, lon)) = self.args.gps {
             app.set_gps(lat, lon);
         }
         if let Some(q) = &self.args.query {
             app.run_query(q);
         }
-        if self.args.walk {
-            app.start_walk_navigation();
+        if self.args.guide {
+            app.save_and_guide_current_route();
         }
 
         win.request_redraw();

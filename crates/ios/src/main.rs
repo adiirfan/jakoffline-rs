@@ -664,6 +664,9 @@ mod ios_app {
 
         let mut app = JakApp::new(&gl, db_path, pm_path, model_path, None, initial_theme)?;
         app.set_native_composer(true);
+        if let Ok(home) = std::env::var("HOME") {
+            app.set_storage_dir(PathBuf::from(home).join("Documents"));
+        }
         if let Some((lat, lon)) = initial_gps {
             app.set_gps(lat, lon);
         }
@@ -671,7 +674,7 @@ mod ios_app {
             app.run_query(&q);
         }
         if initial_walk {
-            app.start_walk_navigation();
+            app.save_and_guide_current_route();
         }
         eprintln!(
             "[JakOffline-iOS] Initialized Metal surface {}x{} fmt={:?} res={}",

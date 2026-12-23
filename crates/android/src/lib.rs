@@ -225,6 +225,7 @@ pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeSurfaceCreated
                 Ok(mut app) => {
                     app.set_safe_insets(st.safe_top, st.safe_bottom);
                     app.set_native_composer(true);
+                    app.set_storage_dir(st.data_dir.clone());
                     if let Some((lat, lon)) = st.last_gps {
                         app.set_gps(lat, lon);
                     }

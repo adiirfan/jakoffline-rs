@@ -9,6 +9,11 @@
 //! - Dedicated background AI worker running fine-tuned `Qwen3.5-0.8B` GGUF in-process via
 //!   static `llama.cpp` (Metal / Vulkan / BLAS / CPU) without ever blocking 60-120 FPS rendering.
 
+mod guidance;
+
+use guidance::{
+    delete_trip_state, load_trip_state, save_trip_state, SavedTripGuidance,
+};
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::glass::Live;
 use holo_glass_draw::{Rect, Rgba};
@@ -16,12 +21,12 @@ use holo_glass_platform::fonts::Weight;
 use holo_glass_platform::gpu::{self, Gl, PageDraw, PageTile};
 use holo_glass_platform::render::Renderer;
 use jak_llm::{AssistantTurn, LocalAssistant, RouteFilters};
-use jak_map::walk::WalkNavigator;
 use jak_map::{
     lat_to_world_y, lon_to_world_x, parse_hex_color, rasterize_route_overlay, MapEngine, MapTheme,
     PlaceLabel, RasterTile, TileKey,
 };
 use jak_router::{RouteResponse, TransitRouter};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -43,9 +48,11 @@ pub enum Action {
     ZoomOut,
     FitRoute,
     CenterGps,
-    StartWalkNav,
-    ToggleWalkMute,
-    StopWalkNav,
+    SaveAndGuide,
+    GuidePrevStep,
+    GuideNextStep,
+    ToggleGuideMute,
+    DeleteSavedTrip,
     ToggleOther,
     ToggleCheaper,
     ToggleBusOnly,
@@ -76,7 +83,7 @@ struct OverlayAnchor {
     theme: MapTheme,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChatMsg {
     is_user: bool,
     text: String,
@@ -89,6 +96,7 @@ enum AiReq {
     ApplyFilters { filters: RouteFilters, label: String },
     SyncFilters(RouteFilters),
     SetGpsOrigin(String),
+    RestoreRoute(RouteResponse),
     ClearChat,
 }
 
@@ -229,7 +237,8 @@ pub struct JakApp {
     pub gps_nearest_label: Option<String>,
     pub gps_live: bool,
     pub heading_deg: Option<f32>,
-    walk_nav: Option<WalkNavigator>,
+    storage_dir: Option<PathBuf>,
+    saved_trip: Option<SavedTripGuidance>,
     speech_queue: VecDeque<(String, bool)>,
 
     // Safe area & keyboard insets in physical pixels
@@ -361,6 +370,19 @@ impl JakApp {
                             AiReq::SetGpsOrigin(stop_name) => {
                                 assistant.gps_origin = Some(stop_name);
                             }
+                            AiReq::RestoreRoute(r) => {
+                                if r.status == "ok" && !r.options.is_empty() {
+                                    assistant.base_origin = Some(r.origin.clone());
+                                    assistant.base_destination = Some(r.destination.clone());
+                                    assistant.last_origin = Some(r.origin.clone());
+                                    assistant.last_destination = Some(r.destination.clone());
+                                    assistant.base_waypoints = if r.waypoints.len() >= 3 {
+                                        Some(r.waypoints.clone())
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
                             AiReq::ClearChat => {
                                 assistant.reset_conversation();
                             }
@@ -410,7 +432,8 @@ impl JakApp {
             gps_nearest_label: None,
             gps_live: false,
             heading_deg: None,
-            walk_nav: None,
+            storage_dir: None,
+            saved_trip: None,
             speech_queue: VecDeque::new(),
             safe_top: 0.0,
             safe_bottom: 0.0,
@@ -479,6 +502,7 @@ impl JakApp {
             self.chat.drain(0..(self.chat.len() - 24));
         }
         self.chat_auto_bottom = true;
+        self.persist_chat_history();
     }
 
     /// Async query dispatch: appends user bubble immediately and runs Qwen3.5-0.8B off-thread.
@@ -699,15 +723,79 @@ impl JakApp {
             return;
         }
         self.chat = vec![Self::welcome_message()];
-        self.current_route = None;
-        self.selected_opt = 0;
+        if let Some(saved) = &self.saved_trip {
+            self.current_route = Some(saved.state.route.clone());
+            self.selected_opt = saved.state.selected_opt;
+        } else {
+            self.current_route = None;
+            self.selected_opt = 0;
+        }
         self.filters = RouteFilters::default();
-        self.walk_nav = None;
         self.chat_scroll_y = 0.0;
         self.chat_max_scroll = 0.0;
         self.chat_auto_bottom = true;
         self.overlay_force_rebuild = true;
+        self.persist_chat_history();
         let _ = self.ai_tx.send(AiReq::ClearChat);
+    }
+
+    /// Set writable app storage directory and automatically restore persisted chat history & saved trip!
+    pub fn set_storage_dir(&mut self, dir: PathBuf) {
+        let _ = std::fs::create_dir_all(&dir);
+        self.storage_dir = Some(dir.clone());
+
+        // 1. Restore saved chat history if we haven't added messages yet
+        if self.chat.len() <= 1 {
+            let hist_path = dir.join("chat_history.json");
+            if let Ok(raw) = std::fs::read_to_string(&hist_path) {
+                if let Ok(msgs) = serde_json::from_str::<Vec<ChatMsg>>(&raw) {
+                    if !msgs.is_empty() {
+                        self.chat = msgs;
+                        if let Some(last_r) = self.chat.iter().rev().find_map(|m| m.route.clone()) {
+                            if last_r.status == "ok" && !last_r.options.is_empty() {
+                                let _ = self.ai_tx.send(AiReq::RestoreRoute(last_r.clone()));
+                                self.current_route = Some(last_r);
+                                self.selected_opt = 0;
+                                self.fit_current_route();
+                            }
+                        }
+                        self.chat_auto_bottom = true;
+                        self.overlay_force_rebuild = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Restore persisted Saved Trip Guidance (survives app restarts!)
+        if let Some(state) = load_trip_state(&dir) {
+            let fallback = state.route.origin_coord;
+            if let Some(guide) = SavedTripGuidance::from_saved(self.map_engine.archive(), state, self.gps_coord, fallback) {
+                let _ = self.ai_tx.send(AiReq::RestoreRoute(guide.state.route.clone()));
+                self.current_route = Some(guide.state.route.clone());
+                self.selected_opt = guide.state.selected_opt;
+                self.saved_trip = Some(guide);
+                self.fit_current_route();
+                self.overlay_force_rebuild = true;
+            }
+        }
+    }
+
+    fn persist_chat_history(&self) {
+        let Some(dir) = &self.storage_dir else { return };
+        let tmp = dir.join("chat_history.json.tmp");
+        let dst = dir.join("chat_history.json");
+        if let Ok(json) = serde_json::to_string(&self.chat) {
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
+    fn persist_saved_trip(&self) {
+        let Some(dir) = &self.storage_dir else { return };
+        if let Some(g) = &self.saved_trip {
+            save_trip_state(dir, &g.state);
+        }
     }
 
     pub fn set_heading(&mut self, deg: f32) {
@@ -721,78 +809,102 @@ impl JakApp {
     }
 
     pub fn has_walk_nav(&self) -> bool {
-        self.walk_nav.is_some()
+        self.saved_trip.is_some()
     }
 
-    pub fn start_walk_navigation(&mut self) {
-        if self.walk_nav.is_some() {
-            self.stop_walk_navigation();
+    /// Save the currently displayed route & option as persistent active Trip Guidance (with offline voice!).
+    pub fn save_and_guide_current_route(&mut self) {
+        let Some(route) = self.current_route.clone() else { return };
+        if route.status != "ok" || route.options.is_empty() {
             return;
         }
-        let (from_lon, from_lat) = match self.gps_coord {
-            Some([lon, lat]) if lat > -6.8 && lat < -5.8 && lon > 106.3 && lon < 107.4 => (lon, lat),
-            _ => (self.center_lon, self.center_lat),
+        let fallback = route.origin_coord;
+        if let Some((guide, speech)) = SavedTripGuidance::start(
+            self.map_engine.archive(),
+            route,
+            self.selected_opt,
+            self.gps_coord,
+            fallback,
+            true,
+        ) {
+            if !speech.is_empty() {
+                self.speech_queue.push_back((speech, true));
+            }
+            self.saved_trip = Some(guide);
+            self.persist_saved_trip();
+            self.fit_guidance_focus();
+            self.overlay_force_rebuild = true;
+        }
+    }
+
+    /// Delete the saved trip from disk and stop voice guidance cleanly when done.
+    pub fn delete_saved_trip(&mut self) {
+        self.saved_trip = None;
+        if let Some(dir) = &self.storage_dir {
+            delete_trip_state(dir);
+        }
+        self.overlay_force_rebuild = true;
+    }
+
+    pub fn advance_guidance_step(&mut self, delta: isize) {
+        let speech = if let Some(g) = &mut self.saved_trip {
+            let fallback = g.state.route.origin_coord;
+            g.advance_step(self.map_engine.archive(), delta, self.gps_coord, fallback)
+                .map(|s| (s, g.state.lang_id))
+        } else {
+            None
         };
+        if let Some((s, is_id)) = speech {
+            self.speech_queue.push_back((s, is_id));
+        }
+        self.persist_saved_trip();
+        self.fit_guidance_focus();
+        self.overlay_force_rebuild = true;
+    }
 
-        // Target: first boarding stop of active route if present, else nearest halte/station from user location!
-        let target: Option<(String, [f64; 2])> = self
-            .current_route
-            .as_ref()
-            .and_then(|r| r.options.get(self.selected_opt))
-            .and_then(|opt| opt.legs.first())
-            .map(|leg| (leg.board_stop.clone(), leg.board_coord))
-            .or_else(|| {
-                self.router
-                    .nearest_stops_at(from_lat, from_lon, 1)
-                    .into_iter()
-                    .next()
-                    .map(|st| (st.name, [st.lon, st.lat]))
-            });
+    fn is_current_route_saved(&self) -> bool {
+        let (Some(cur), Some(saved)) = (&self.current_route, &self.saved_trip) else {
+            return false;
+        };
+        cur.origin == saved.state.route.origin
+            && cur.destination == saved.state.route.destination
+            && cur.waypoints == saved.state.route.waypoints
+            && self.selected_opt == saved.state.selected_opt
+    }
 
-        let Some((target_name, [to_lon, to_lat])) = target else {
+    pub fn fit_guidance_focus(&mut self) {
+        let Some(g) = &self.saved_trip else {
+            self.fit_current_route();
             return;
         };
-
-        let route = self.map_engine.route_walk(from_lon, from_lat, to_lon, to_lat, &target_name);
-        let (nav, opening_speech) = WalkNavigator::start(route, true);
-        self.speech_queue.push_back((opening_speech, true));
-        self.walk_nav = Some(nav);
-        self.fit_walk_route();
-        self.overlay_force_rebuild = true;
-    }
-
-    pub fn stop_walk_navigation(&mut self) {
-        self.walk_nav = None;
-        self.overlay_force_rebuild = true;
-    }
-
-    pub fn fit_walk_route(&mut self) {
-        let Some(nav) = &self.walk_nav else { return };
-        if nav.route.polyline.is_empty() {
-            return;
+        if let Some(poly) = g.walk_polyline() {
+            if !poly.is_empty() {
+                let mut min_lon = f64::INFINITY;
+                let mut max_lon = f64::NEG_INFINITY;
+                let mut min_lat = f64::INFINITY;
+                let mut max_lat = f64::NEG_INFINITY;
+                for &[lon, lat] in poly {
+                    min_lon = min_lon.min(lon);
+                    max_lon = max_lon.max(lon);
+                    min_lat = min_lat.min(lat);
+                    max_lat = max_lat.max(lat);
+                }
+                self.center_lon = (min_lon + max_lon) * 0.5;
+                self.center_lat = (min_lat + max_lat) * 0.5;
+                let span_lon = (max_lon - min_lon).max(0.0025);
+                let span_lat = (max_lat - min_lat).max(0.0025);
+                let vw = if self.map_rect.w > 100.0 { self.map_rect.w as f64 } else { 780.0 } * 0.68;
+                let vh = if self.map_rect.h > 100.0 { self.map_rect.h as f64 } else { 520.0 } * 0.52;
+                let zx = (vw * 360.0 / (256.0 * span_lon)).log2();
+                let zy = (vh * 180.0 / (256.0 * span_lat)).log2();
+                let z = zx.min(zy).clamp(MIN_ZOOM, 17.2);
+                self.zoom = z;
+                self.target_zoom = z;
+                self.overlay_force_rebuild = true;
+                return;
+            }
         }
-        let mut min_lon = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        for &[lon, lat] in &nav.route.polyline {
-            min_lon = min_lon.min(lon);
-            max_lon = max_lon.max(lon);
-            min_lat = min_lat.min(lat);
-            max_lat = max_lat.max(lat);
-        }
-        self.center_lon = (min_lon + max_lon) * 0.5;
-        self.center_lat = (min_lat + max_lat) * 0.5;
-        let span_lon = (max_lon - min_lon).max(0.0025);
-        let span_lat = (max_lat - min_lat).max(0.0025);
-        let vw = if self.map_rect.w > 100.0 { self.map_rect.w as f64 } else { 780.0 } * 0.68;
-        let vh = if self.map_rect.h > 100.0 { self.map_rect.h as f64 } else { 520.0 } * 0.52;
-        let zx = (vw * 360.0 / (256.0 * span_lon)).log2();
-        let zy = (vh * 180.0 / (256.0 * span_lat)).log2();
-        let z = zx.min(zy).clamp(MIN_ZOOM, 17.2);
-        self.zoom = z;
-        self.target_zoom = z;
-        self.overlay_force_rebuild = true;
+        self.fit_current_route();
     }
 
     fn has_active_route(&self) -> bool {
@@ -819,12 +931,12 @@ impl JakApp {
         } else {
             self.gps_nearest_label = Some("GPS Outside Jakarta".to_string());
         }
-        if let Some(nav) = &mut self.walk_nav {
-            let prev_len = nav.route.polyline.len();
-            if let Some(speech) = nav.update_gps(self.map_engine.archive(), lon, lat) {
-                self.speech_queue.push_back((speech, nav.lang_id));
+        if let Some(g) = &mut self.saved_trip {
+            let prev_len = g.walk_polyline().map(|p| p.len()).unwrap_or(0);
+            if let Some(speech) = g.update_gps(self.map_engine.archive(), lon, lat) {
+                self.speech_queue.push_back((speech, g.state.lang_id));
             }
-            if nav.route.polyline.len() != prev_len {
+            if g.walk_polyline().map(|p| p.len()).unwrap_or(0) != prev_len {
                 self.overlay_force_rebuild = true;
             }
         }
@@ -1014,22 +1126,25 @@ impl JakApp {
                 self.last_camera_move = Instant::now();
             }
             Action::FitRoute => {
-                if self.walk_nav.is_some() && self.current_route.is_none() {
-                    self.fit_walk_route();
-                } else {
-                    self.fit_current_route();
+                self.fit_current_route();
+            }
+            Action::SaveAndGuide => {
+                self.save_and_guide_current_route();
+            }
+            Action::GuidePrevStep => {
+                self.advance_guidance_step(-1);
+            }
+            Action::GuideNextStep => {
+                self.advance_guidance_step(1);
+            }
+            Action::ToggleGuideMute => {
+                if let Some(g) = &mut self.saved_trip {
+                    g.toggle_mute();
                 }
+                self.persist_saved_trip();
             }
-            Action::StartWalkNav => {
-                self.start_walk_navigation();
-            }
-            Action::ToggleWalkMute => {
-                if let Some(nav) = &mut self.walk_nav {
-                    nav.muted = !nav.muted;
-                }
-            }
-            Action::StopWalkNav => {
-                self.stop_walk_navigation();
+            Action::DeleteSavedTrip => {
+                self.delete_saved_trip();
             }
             Action::CenterGps => {
                 if let Some([lon, lat]) = self.gps_coord {
@@ -1276,7 +1391,7 @@ impl JakApp {
 
         if should_rasterize_overlay {
             let opt_ref = self.current_route.as_ref().and_then(|r| r.options.get(self.selected_opt));
-            let walk_poly = self.walk_nav.as_ref().map(|n| n.route.polyline.as_slice());
+            let walk_poly = self.saved_trip.as_ref().and_then(|g| g.walk_polyline());
             let rgba = rasterize_route_overlay(
                 ow,
                 oh,
@@ -1375,12 +1490,12 @@ impl JakApp {
             }
         }
 
-        // Pin for active walking navigation destination
-        if let Some(nav) = &self.walk_nav {
-            let [tlon, tlat] = nav.route.target_coord;
+        // Pin for active Saved Trip Guidance walking target
+        if let Some((label, [tlon, tlat])) = self.saved_trip.as_ref().and_then(|g| {
+            if g.walk_polyline().is_some() { g.target_pin() } else { None }
+        }) {
             let (px, py) = to_scr(tlon, tlat);
             if map_rect.contains(px, py) {
-                let label = nav.route.target_name.as_str();
                 let em = 11.0 * dp;
                 let tw = renderer.measure(label, em, 160.0 * dp, Weight::Bold);
                 let pw = tw + 14.0 * dp;
@@ -1413,7 +1528,14 @@ impl JakApp {
             };
             if let Some(opt) = res.options.get(self.selected_opt) {
                 for td in &opt.transfers_detail {
-                    draw_pin(td.from_coord[0], td.from_coord[1], &td.from_stop, Rgba::hex(0xD97706));
+                    if td.transfer_type != "waypoint" {
+                        draw_pin(td.from_coord[0], td.from_coord[1], &td.from_stop, Rgba::hex(0xD97706));
+                    }
+                }
+                for td in &opt.transfers_detail {
+                    if td.transfer_type == "waypoint" {
+                        draw_pin(td.from_coord[0], td.from_coord[1], &td.from_stop, Rgba::hex(0x0284C7));
+                    }
                 }
             }
             draw_pin(res.origin_coord[0], res.origin_coord[1], &res.origin, Rgba::hex(0x059669));
@@ -1452,25 +1574,9 @@ impl JakApp {
             self.hits.push(HitBox { rect: r, action: act });
             rx -= 7.0 * dp;
         };
-        let walk_active = self.walk_nav.is_some();
-        let walk_lbl = if walk_active { "Stop" } else { "Walk" };
         if portrait {
-            add_hud_pill("Fit", 40.0 * dp, Action::FitRoute);
-            add_hud_pill(theme_lbl, 60.0 * dp, Action::ToggleTheme);
-            // Highlighted Walk / Stop pill right next to Theme for 1-tap offline voice walking nav
-            let ww = 50.0 * dp;
-            rx -= ww;
-            let wr = Rect::new(rx, hud_y, ww, 34.0 * dp);
-            if walk_active {
-                ui_batch.rect(wr, Rgba::hex(0x2563EB), wr.h * 0.5);
-                let tw = renderer.measure(walk_lbl, 11.2 * dp, ww - 6.0, Weight::Bold);
-                renderer.text(gl, &mut ui_batch, walk_lbl, wr.x + (ww - tw) * 0.5, wr.y + 21.5 * dp, 11.2 * dp, ww - 6.0, Rgba::hex(0xFFFFFF), Weight::Bold);
-            } else {
-                ui_batch.glass(wr, wr.h * 0.5, pal.glass_tint, dark, dp, Live::default());
-                let tw = renderer.measure(walk_lbl, 11.2 * dp, ww - 6.0, Weight::Bold);
-                renderer.text(gl, &mut ui_batch, walk_lbl, wr.x + (ww - tw) * 0.5, wr.y + 21.5 * dp, 11.2 * dp, ww - 6.0, Rgba::hex(0x38BDF8), Weight::Bold);
-            }
-            self.hits.push(HitBox { rect: wr, action: Action::StartWalkNav });
+            add_hud_pill("Fit", 42.0 * dp, Action::FitRoute);
+            add_hud_pill(theme_lbl, 64.0 * dp, Action::ToggleTheme);
 
             let bx = map_rect.x + map_rect.w - 46.0 * dp;
             let mut by = map_rect.y + map_rect.h - 42.0 * dp;
@@ -1488,60 +1594,71 @@ impl JakApp {
             add_hud_pill("-", 34.0 * dp, Action::ZoomOut);
             add_hud_pill("Fit", 46.0 * dp, Action::FitRoute);
             add_hud_pill(theme_lbl, 68.0 * dp, Action::ToggleTheme);
-            add_hud_pill(walk_lbl, 56.0 * dp, Action::StartWalkNav);
         }
 
-        // 5b. Live Turn-by-Turn Voice Walking Banner floating cleanly at bottom-left of Map!
-        if let Some(banner) = self.walk_nav.as_ref().map(|n| n.banner()) {
-            let bw = (map_rect.w - (if portrait { 66.0 * dp } else { 32.0 * dp })).min(380.0 * dp);
-            let bh = 62.0 * dp;
+        // 5b. Persistent Saved Trip Voice Guidance Banner (Step-by-step Walk + Bus/Train + Delete when Done)
+        if let Some(banner) = self.saved_trip.as_ref().map(|g| g.banner(self.gps_coord)) {
+            let bw = (map_rect.w - (if portrait { 66.0 * dp } else { 32.0 * dp })).min(420.0 * dp);
+            let bh = 74.0 * dp;
             let br = Rect::new(map_rect.x + 12.0 * dp, map_rect.y + map_rect.h - bh - 10.0 * dp, bw, bh);
             let (b_bg, b_border, b_fg, b_sub) = if dark {
-                (Rgba::hex(0x0B1A33).with_alpha(0.94), Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF), Rgba::hex(0x93C5FD))
+                (Rgba::hex(0x0B1A33).with_alpha(0.95), Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF), Rgba::hex(0x93C5FD))
             } else {
-                (Rgba::hex(0xEFF6FF).with_alpha(0.96), Rgba::hex(0x2563EB), Rgba::hex(0x0F172A), Rgba::hex(0x1D4ED8))
+                (Rgba::hex(0xEFF6FF).with_alpha(0.97), Rgba::hex(0x2563EB), Rgba::hex(0x0F172A), Rgba::hex(0x1D4ED8))
             };
             ui_batch.rect(br, b_bg, 14.0 * dp);
             ui_batch.outline(br, b_border, 14.0 * dp, 1.3 * dp);
 
-            // Turn arrow badge
-            let ab = Rect::new(br.x + 9.0 * dp, br.y + 11.0 * dp, 40.0 * dp, 40.0 * dp);
-            ui_batch.rect(ab, Rgba::hex(0x2563EB), 11.0 * dp);
-            let atw = renderer.measure(banner.arrow, 18.0 * dp, 36.0 * dp, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, banner.arrow, ab.x + (ab.w - atw) * 0.5, ab.y + 26.5 * dp, 18.0 * dp, 36.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            // Step icon badge
+            let ab = Rect::new(br.x + 9.0 * dp, br.y + 10.0 * dp, 38.0 * dp, 38.0 * dp);
+            ui_batch.rect(ab, if banner.is_walk { Rgba::hex(0x2563EB) } else { Rgba::hex(0x059669) }, 11.0 * dp);
+            let atw = renderer.measure(banner.arrow, 17.0 * dp, 34.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, banner.arrow, ab.x + (ab.w - atw) * 0.5, ab.y + 25.0 * dp, 17.0 * dp, 34.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
 
-            // Voice/Mute + Stop compact buttons on right edge of banner
-            let stop_r = Rect::new(br.x + br.w - 30.0 * dp, br.y + 8.0 * dp, 22.0 * dp, 22.0 * dp);
-            let mute_r = Rect::new(stop_r.x - 42.0 * dp, br.y + 8.0 * dp, 38.0 * dp, 22.0 * dp);
-            ui_batch.rect(stop_r, Rgba::hex(0xDC2626).with_alpha(0.88), 11.0 * dp);
-            let stw = renderer.measure("x", 10.5 * dp, 20.0 * dp, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, "x", stop_r.x + (stop_r.w - stw) * 0.5, stop_r.y + 14.5 * dp, 10.5 * dp, 20.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
-            self.hits.push(HitBox { rect: stop_r, action: Action::StopWalkNav });
+            // Top-right compact Voice/Mute + Done (delete) controls
+            let done_w = 38.0 * dp;
+            let mute_w = 38.0 * dp;
+            let done_r = Rect::new(br.x + br.w - done_w - 8.0 * dp, br.y + 8.0 * dp, done_w, 21.0 * dp);
+            let mute_r = Rect::new(done_r.x - mute_w - 5.0 * dp, br.y + 8.0 * dp, mute_w, 21.0 * dp);
+            ui_batch.rect(done_r, Rgba::hex(0xDC2626).with_alpha(0.92), 10.5 * dp);
+            let dtw = renderer.measure("Done", 8.8 * dp, done_w - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "Done", done_r.x + (done_r.w - dtw) * 0.5, done_r.y + 13.8 * dp, 8.8 * dp, done_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+            self.hits.push(HitBox { rect: done_r, action: Action::DeleteSavedTrip });
 
             let mlbl = if banner.muted { "Mute" } else { "Voice" };
-            ui_batch.rect(mute_r, if banner.muted { pal.surface_2 } else { Rgba::hex(0x059669) }, 11.0 * dp);
-            let mtw = renderer.measure(mlbl, 9.0 * dp, 34.0 * dp, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, mlbl, mute_r.x + (mute_r.w - mtw) * 0.5, mute_r.y + 14.2 * dp, 9.0 * dp, 34.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
-            self.hits.push(HitBox { rect: mute_r, action: Action::ToggleWalkMute });
+            ui_batch.rect(mute_r, if banner.muted { pal.surface_2 } else { Rgba::hex(0x059669) }, 10.5 * dp);
+            let mtw = renderer.measure(mlbl, 8.8 * dp, mute_w - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, mlbl, mute_r.x + (mute_r.w - mtw) * 0.5, mute_r.y + 13.8 * dp, 8.8 * dp, mute_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+            self.hits.push(HitBox { rect: mute_r, action: Action::ToggleGuideMute });
 
-            // Primary instruction + remaining distance/ETA
+            // Bottom-right step controls (< / Next)
+            let next_w = 38.0 * dp;
+            let prev_w = 24.0 * dp;
+            let next_r = Rect::new(br.x + br.w - next_w - 8.0 * dp, br.y + bh - 27.0 * dp, next_w, 20.0 * dp);
+            let prev_r = Rect::new(next_r.x - prev_w - 4.0 * dp, br.y + bh - 27.0 * dp, prev_w, 20.0 * dp);
+            let has_prev = banner.step_idx > 0;
+            let has_next = banner.step_idx + 1 < banner.step_count;
+            ui_batch.rect(prev_r, if has_prev { pal.surface_2 } else { pal.surface_2.with_alpha(0.45) }, 10.0 * dp);
+            let ptw = renderer.measure("<", 9.5 * dp, prev_w - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "<", prev_r.x + (prev_r.w - ptw) * 0.5, prev_r.y + 13.5 * dp, 9.5 * dp, prev_w - 4.0, if has_prev { b_fg } else { pal.muted }, Weight::Bold);
+            if has_prev {
+                self.hits.push(HitBox { rect: prev_r, action: Action::GuidePrevStep });
+            }
+            ui_batch.rect(next_r, if has_next { Rgba::hex(0x2563EB) } else { pal.surface_2.with_alpha(0.45) }, 10.0 * dp);
+            let ntw = renderer.measure("Next", 8.8 * dp, next_w - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "Next", next_r.x + (next_r.w - ntw) * 0.5, next_r.y + 13.5 * dp, 8.8 * dp, next_w - 4.0, if has_next { Rgba::hex(0xFFFFFF) } else { pal.muted }, Weight::Bold);
+            if has_next {
+                self.hits.push(HitBox { rect: next_r, action: Action::GuideNextStep });
+            }
+
+            // Text block: headline, live instruction, step sub-info
             let tx = ab.x + ab.w + 9.0 * dp;
-            let top_w = (mute_r.x - tx - 6.0 * dp).max(80.0 * dp);
-            let bot_w = (br.x + br.w - tx - 10.0 * dp).max(120.0 * dp);
-            let headline = if banner.arrived {
-                format!("Arrived • {}", banner.target_name)
-            } else {
-                format!("{} m • {}", banner.dist_to_turn_m, banner.target_name)
-            };
-            renderer.text(gl, &mut ui_batch, &headline, tx, br.y + 22.0 * dp, 11.8 * dp, top_w, b_fg, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, &banner.instruction, tx, br.y + 39.0 * dp, 10.2 * dp, bot_w, b_fg, Weight::Regular);
-            let sub = format!(
-                "{} m • ~{} min • {}",
-                banner.remaining_m,
-                banner.remaining_min,
-                if banner.is_street_routed { "Street Nav (Offline)" } else { "Direct Bearing" }
-            );
-            renderer.text(gl, &mut ui_batch, &sub, tx, br.y + 53.5 * dp, 9.2 * dp, bot_w, b_sub, Weight::Regular);
+            let top_w = (mute_r.x - tx - 6.0 * dp).max(76.0 * dp);
+            let mid_w = (br.x + br.w - tx - 10.0 * dp).max(110.0 * dp);
+            let sub_w = (prev_r.x - tx - 6.0 * dp).max(90.0 * dp);
+            renderer.text(gl, &mut ui_batch, &banner.headline, tx, br.y + 21.5 * dp, 11.4 * dp, top_w, b_fg, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, &banner.instruction, tx, br.y + 39.0 * dp, 10.0 * dp, mid_w, b_fg, Weight::Regular);
+            renderer.text(gl, &mut ui_batch, &banner.sub, tx, br.y + 60.5 * dp, 9.0 * dp, sub_w, b_sub, Weight::Regular);
         }
 
         // 6. Clean Chat-First Panel (Header + Active Filter Pills + Scrollable Chat Thread + Pinned Composer)
@@ -1645,6 +1762,8 @@ impl JakApp {
                             }
                             if opt.walk_end.is_some() { timeline_h += 21.0 * dp; }
                             if opt.fare_note.is_some() { timeline_h += 18.0 * dp; }
+                            // Room for the "Save & Start Guidance (Voice)" / "Saved Trip Active • Delete" action bar
+                            timeline_h += 38.0 * dp;
                             bh += timeline_h + 6.0 * dp;
                         }
                     }
@@ -1726,13 +1845,19 @@ impl JakApp {
                                     iy += 37.0 * dp;
 
                                     if let Some(td) = opt.transfers_detail.iter().find(|t| t.after_leg == li + 1) {
-                                        ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.4 * dp, Rgba::hex(0xF59E0B));
-                                        let t_txt = if td.walk_m > 0 {
-                                            format!("Walk {} m ({} min, {}) → {}", td.walk_m, td.walk_min, td.tap_note, td.to_stop)
+                                        if td.transfer_type == "waypoint" {
+                                            ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 4.2 * dp, Rgba::hex(0x38BDF8));
+                                            let t_txt = format!("Stopover: {} ({})", td.from_stop, td.tap_note);
+                                            renderer.text(gl, &mut ui_batch, &t_txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, Rgba::hex(0x38BDF8), Weight::Bold);
                                         } else {
-                                            format!("Transfer at {} ({})", td.to_stop, td.tap_note)
-                                        };
-                                        renderer.text(gl, &mut ui_batch, &t_txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.0 * dp, text_w - 18.0 * dp, pal.muted, Weight::Regular);
+                                            ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.4 * dp, Rgba::hex(0xF59E0B));
+                                            let t_txt = if td.walk_m > 0 {
+                                                format!("Walk {} m ({} min, {}) → {}", td.walk_m, td.walk_min, td.tap_note, td.to_stop)
+                                            } else {
+                                                format!("Transfer at {} ({})", td.to_stop, td.tap_note)
+                                            };
+                                            renderer.text(gl, &mut ui_batch, &t_txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.0 * dp, text_w - 18.0 * dp, pal.muted, Weight::Regular);
+                                        }
                                         iy += 21.0 * dp;
                                     }
                                 }
@@ -1748,6 +1873,39 @@ impl JakApp {
                                 }
                                 if let Some(note) = &opt.fare_note {
                                     renderer.text(gl, &mut ui_batch, note, tx0, iy + 10.0 * dp, 9.5 * dp, text_w, pal.green_text, Weight::Regular);
+                                    iy += 18.0 * dp;
+                                }
+                                // Prominent Save & Start Voice Guidance / Delete Saved Trip bar
+                                let btn_y = iy + 6.0 * dp;
+                                let btn_h = 30.0 * dp;
+                                if self.is_current_route_saved() {
+                                    let del_w = 68.0 * dp;
+                                    let st_r = Rect::new(tx0, btn_y, text_w - del_w - 6.0 * dp, btn_h);
+                                    let del_r = Rect::new(tx0 + text_w - del_w, btn_y, del_w, btn_h);
+                                    draw_clipped_card(&mut ui_batch, st_r, 9.0 * dp, pal.green_bg, Some(Rgba::hex(0x059669)), 1.0 * dp);
+                                    let step_info = self
+                                        .saved_trip
+                                        .as_ref()
+                                        .map(|g| format!("Saved Trip Active • Step {}/{}", g.state.current_step + 1, g.steps.len().max(1)))
+                                        .unwrap_or_else(|| "Saved Trip Active".to_string());
+                                    let stw = renderer.measure(&step_info, 10.2 * dp, st_r.w - 10.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, &step_info, st_r.x + (st_r.w - stw) * 0.5, st_r.y + 19.2 * dp, 10.2 * dp, st_r.w - 10.0 * dp, pal.green_text, Weight::Bold);
+
+                                    draw_clipped_card(&mut ui_batch, del_r, 9.0 * dp, Rgba::hex(0xDC2626), None, 0.0);
+                                    let dtw = renderer.measure("Delete", 10.2 * dp, del_w - 8.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, "Delete", del_r.x + (del_r.w - dtw) * 0.5, del_r.y + 19.2 * dp, 10.2 * dp, del_w - 8.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+                                    if del_r.y + del_r.h > chat_top && del_r.y < chat_bottom {
+                                        self.hits.push(HitBox { rect: del_r, action: Action::DeleteSavedTrip });
+                                    }
+                                } else {
+                                    let save_r = Rect::new(tx0, btn_y, text_w, btn_h);
+                                    draw_clipped_card(&mut ui_batch, save_r, 9.0 * dp, Rgba::hex(0x2563EB), None, 0.0);
+                                    let slbl = "Save Route & Start Voice Guidance";
+                                    let stw = renderer.measure(slbl, 10.6 * dp, text_w - 12.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, slbl, save_r.x + (save_r.w - stw) * 0.5, save_r.y + 19.5 * dp, 10.6 * dp, text_w - 12.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+                                    if save_r.y + save_r.h > chat_top && save_r.y < chat_bottom {
+                                        self.hits.push(HitBox { rect: save_r, action: Action::SaveAndGuide });
+                                    }
                                 }
                             }
                         }

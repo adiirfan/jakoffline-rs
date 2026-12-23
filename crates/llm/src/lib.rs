@@ -69,6 +69,7 @@ pub struct LocalAssistant {
     load_attempted: bool,
     pub base_origin: Option<String>,
     pub base_destination: Option<String>,
+    pub base_waypoints: Option<Vec<String>>,
     pub last_origin: Option<String>,
     pub last_destination: Option<String>,
     pub gps_origin: Option<String>,
@@ -91,6 +92,7 @@ impl LocalAssistant {
             load_attempted: false,
             base_origin: None,
             base_destination: None,
+            base_waypoints: None,
             last_origin: None,
             last_destination: None,
             gps_origin: None,
@@ -167,6 +169,7 @@ impl LocalAssistant {
     pub fn reset_conversation(&mut self) {
         self.base_origin = None;
         self.base_destination = None;
+        self.base_waypoints = None;
         self.last_origin = None;
         self.last_destination = None;
         self.pending_destination = None;
@@ -198,12 +201,24 @@ impl LocalAssistant {
         }
         self.filters = new_filters;
 
-        let (orig, dest) = if self.filters.reversed { (bd, bo) } else { (bo, bd) };
         let opts = self.build_query_options(None);
-        let res = router.find_route(&orig, &dest, &opts);
-        self.record_shown(&res);
-        self.last_origin = Some(if orig.starts_with("@gps:") { orig } else { res.origin.clone() });
-        self.last_destination = Some(if dest.starts_with("@gps:") { dest } else { res.destination.clone() });
+        let res = if let Some(mut wps) = self.base_waypoints.clone() {
+            if self.filters.reversed {
+                wps.reverse();
+            }
+            let r = router.find_multi_route(&wps, &opts);
+            self.record_shown(&r);
+            self.last_origin = Some(if wps[0].starts_with("@gps:") { wps[0].clone() } else { r.origin.clone() });
+            self.last_destination = Some(if wps.last().unwrap().starts_with("@gps:") { wps.last().unwrap().clone() } else { r.destination.clone() });
+            r
+        } else {
+            let (orig, dest) = if self.filters.reversed { (bd, bo) } else { (bo, bd) };
+            let r = router.find_route(&orig, &dest, &opts);
+            self.record_shown(&r);
+            self.last_origin = Some(if orig.starts_with("@gps:") { orig } else { r.origin.clone() });
+            self.last_destination = Some(if dest.starts_with("@gps:") { dest } else { r.destination.clone() });
+            r
+        };
 
         let reply = format_detailed_reply(&res, false, &self.filters);
         AssistantTurn {
@@ -353,6 +368,78 @@ impl LocalAssistant {
             }
         }
 
+        // Multi-stop chained route in one message (e.g. "dari pik terus ke velbak terus ke manggarai")
+        if let Some((mut wps, has_explicit_origin)) = extract_multi_stops(trimmed) {
+            if !has_explicit_origin {
+                let fallback_orig = match &self.last_origin {
+                    Some(lo) if !lo.starts_with("@gps:") => Some(lo.clone()),
+                    _ => self.gps_origin.clone().or_else(|| self.last_origin.clone()),
+                };
+                if let Some(fo) = fallback_orig {
+                    wps.insert(0, fo);
+                } else {
+                    let chain_txt = wps.join(" → ");
+                    self.pending_destination = Some(chain_txt.clone());
+                    let msg = if is_id {
+                        format!("Mau berangkat dari mana untuk rute {chain_txt}? (GPS belum terkunci — sebutkan halte/daerah asalmu)")
+                    } else {
+                        format!("Where are you starting from for {chain_txt}? (No GPS lock yet — mention your starting stop/area)")
+                    };
+                    return AssistantTurn {
+                        user: trimmed.to_string(),
+                        reply: msg,
+                        route: None,
+                        engine: "Multi-Stop".to_string(),
+                        llm_ms: 0.0,
+                        filters: self.filters.clone(),
+                    };
+                }
+            }
+            if wps.len() >= 3 {
+                self.pending_destination = None;
+                if is_cheap {
+                    self.filters.cheaper = true;
+                }
+                if is_bus_only {
+                    self.filters.bus_only = true;
+                }
+                self.filters.alt_step = 0;
+                self.filters.reversed = false;
+                self.shown_combos.clear();
+
+                let opts = self.build_query_options(None);
+                let res = router.find_multi_route(&wps, &opts);
+                if res.status == "ok" {
+                    let stored_wps: Vec<String> = wps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, raw)| {
+                            if raw.starts_with("@gps:") {
+                                raw.clone()
+                            } else {
+                                res.waypoints.get(i).cloned().unwrap_or_else(|| raw.clone())
+                            }
+                        })
+                        .collect();
+                    self.base_origin = Some(stored_wps[0].clone());
+                    self.base_destination = Some(stored_wps.last().unwrap().clone());
+                    self.base_waypoints = Some(stored_wps.clone());
+                    self.last_origin = Some(stored_wps[0].clone());
+                    self.last_destination = Some(stored_wps.last().unwrap().clone());
+                    self.record_shown(&res);
+                }
+                let reply = format_detailed_reply(&res, is_id, &self.filters);
+                return AssistantTurn {
+                    user: trimmed.to_string(),
+                    reply,
+                    route: Some(res),
+                    engine: "Multi-Stop RAPTOR".to_string(),
+                    llm_ms: 0.0,
+                    filters: self.filters.clone(),
+                };
+            }
+        }
+
         // New or follow-up natural-language query -> run fine-tuned Qwen3.5-0.8B!
         let mut engine = "Rule Parser".to_string();
         let mut llm_ms = 0.0;
@@ -458,6 +545,7 @@ impl LocalAssistant {
             let stored_dest = if final_dest.starts_with("@gps:") { final_dest.clone() } else { res.destination.clone() };
             self.base_origin = Some(stored_orig.clone());
             self.base_destination = Some(stored_dest.clone());
+            self.base_waypoints = None;
             self.last_origin = Some(stored_orig);
             self.last_destination = Some(stored_dest);
             self.record_shown(&res);
@@ -659,6 +747,194 @@ fn gps_label(s: &str) -> &str {
     }
 }
 
+/// Detect multi-stop chained trip requests in one message:
+/// e.g. "Mau pergi dari pik terus ke velbak terus ke manggarai",
+///      "dari layur ke senayan lalu ke blok m",
+///      "ke velbak terus ke manggarai",
+///      "from PIK 2 to Velbak then to Manggarai",
+///      "pik -> velbak -> manggarai".
+fn extract_multi_stops(text: &str) -> Option<(Vec<String>, bool)> {
+    const HOP_SEPS: &[&str] = &[
+        " habis itu ke ",
+        " abis itu ke ",
+        " setelah itu ke ",
+        " abistu ke ",
+        " terus ke ",
+        " trus ke ",
+        " lalu ke ",
+        " lanjut ke ",
+        " kemudian ke ",
+        " mampir ke ",
+        " and then to ",
+        " after that to ",
+        " then to ",
+        " and then ",
+        " -> ",
+        " → ",
+    ];
+
+    let cleaned_ws: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parts: Vec<String> = vec![cleaned_ws];
+    let mut found_sep = false;
+    loop {
+        let mut next_parts = Vec::with_capacity(parts.len() + 1);
+        let mut split_any = false;
+        for part in parts {
+            let low = part.to_lowercase();
+            let mut best: Option<(usize, usize)> = None;
+            for &sep in HOP_SEPS {
+                if let Some(idx) = low.find(sep) {
+                    if best.map(|(bi, _)| idx < bi).unwrap_or(true) {
+                        best = Some((idx, sep.len()));
+                    }
+                }
+            }
+            if let Some((idx, slen)) = best {
+                next_parts.push(part[..idx].trim().to_string());
+                next_parts.push(part[idx + slen..].trim().to_string());
+                split_any = true;
+                found_sep = true;
+            } else {
+                next_parts.push(part);
+            }
+        }
+        parts = next_parts;
+        if !split_any {
+            break;
+        }
+    }
+    if !found_sep || parts.len() < 2 {
+        return None;
+    }
+
+    let strip_leading_filler = |raw: &str| -> (String, bool) {
+        let mut s = raw.trim().trim_matches(|c: char| c == '?' || c == '!' || c == '.' || c == ',').to_string();
+        let mut explicit_origin = false;
+        let orig_prefixes = [
+            "aku mau pergi dari ",
+            "saya mau pergi dari ",
+            "gua mau pergi dari ",
+            "gue mau pergi dari ",
+            "mau pergi dari ",
+            "mau jalan dari ",
+            "mau berangkat dari ",
+            "pergi dari ",
+            "berangkat dari ",
+            "gua di ",
+            "gue di ",
+            "aku di ",
+            "saya di ",
+            "lagi di ",
+            "i want to go from ",
+            "want to go from ",
+            "go from ",
+            "starting from ",
+            "start from ",
+            "dari ",
+            "from ",
+        ];
+        let low = s.to_lowercase();
+        for p in orig_prefixes {
+            if let Some(idx) = low.find(p) {
+                s = s[idx + p.len()..].trim().to_string();
+                explicit_origin = true;
+                break;
+            }
+        }
+        if !explicit_origin {
+            let dest_prefixes = [
+                "aku mau ke ",
+                "saya mau ke ",
+                "gua mau ke ",
+                "gue mau ke ",
+                "mau pergi ke ",
+                "mau ke ",
+                "pergi ke ",
+                "i want to go to ",
+                "want to go to ",
+                "go to ",
+                "ke ",
+                "to ",
+            ];
+            let low2 = s.to_lowercase();
+            for p in dest_prefixes {
+                if low2.starts_with(p) {
+                    s = s[p.len()..].trim().to_string();
+                    break;
+                }
+            }
+        }
+        (s, explicit_origin)
+    };
+
+    let strip_trailing_filters = |raw: &str| -> String {
+        let mut s = raw.trim().trim_matches(|c: char| c == '?' || c == '!' || c == '.' || c == ',').to_string();
+        let tails = [
+            " bus only", " tj only", " brt aja", " bus aja", " tanpa kereta", " tanpa krl",
+            " termurah", " paling murah", " lebih murah", " cheaper", " cheapest", " gimana", " naik apa",
+        ];
+        loop {
+            let low = s.to_lowercase();
+            let mut trimmed = false;
+            for t in tails {
+                if low.ends_with(t) {
+                    s = s[..s.len() - t.len()].trim().to_string();
+                    trimmed = true;
+                }
+            }
+            if !trimmed {
+                break;
+            }
+        }
+        s
+    };
+
+    let (first_clean, mut has_explicit_origin) = strip_leading_filler(&parts[0]);
+    let mut stops: Vec<String> = Vec::new();
+
+    let first_low = first_clean.to_lowercase();
+    let mut split_first = false;
+    for mid in [" ke ", " to "] {
+        if let Some(idx) = first_low.find(mid) {
+            let a = strip_trailing_filters(&first_clean[..idx]);
+            let b = strip_trailing_filters(&first_clean[idx + mid.len()..]);
+            if !a.is_empty() && !b.is_empty() {
+                stops.push(a);
+                stops.push(b);
+                has_explicit_origin = true;
+                split_first = true;
+                break;
+            }
+        }
+    }
+    if !split_first && !first_clean.is_empty() {
+        stops.push(strip_trailing_filters(&first_clean));
+    }
+
+    for p in parts.iter().skip(1) {
+        let mut item = p.trim().to_string();
+        for pref in ["ke ", "to "] {
+            if item.to_lowercase().starts_with(pref) {
+                item = item[pref.len()..].trim().to_string();
+            }
+        }
+        let item = strip_trailing_filters(&item);
+        if !item.is_empty() {
+            stops.push(item);
+        }
+    }
+
+    if !has_explicit_origin && stops.len() >= 3 && (text.contains("->") || text.contains('→')) {
+        has_explicit_origin = true;
+    }
+
+    if stops.len() >= 3 || (!has_explicit_origin && stops.len() >= 2) {
+        Some((stops, has_explicit_origin))
+    } else {
+        None
+    }
+}
+
 fn parse_qwen_tool_params(raw: &str) -> Option<HashMap<String, String>> {
     let mut map = HashMap::new();
     let mut cursor = raw;
@@ -772,6 +1048,11 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
     if filters.alt_step > 0 { tags.push("Alternative"); }
     let tag_str = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" • ")) };
 
+    let route_title = if res.waypoints.len() >= 3 {
+        res.waypoints.join(" → ")
+    } else {
+        format!("{} → {}", res.origin, res.destination)
+    };
     if indonesian {
         let hint = if res.options.len() > 1 {
             format!(" Pilih Opt 1–{} di bawah untuk ganti jalur di peta.", res.options.len())
@@ -779,9 +1060,8 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
             String::new()
         };
         format!(
-            "Rute {} → {}{}: naik {} (est. ~{} menit, Rp {}, {}x transit).{}",
-            res.origin,
-            res.destination,
+            "Rute {}{}: naik {} (est. ~{} menit, Rp {}, {}x transit).{}",
+            route_title,
             tag_str,
             chain.join(" → "),
             opt.est_total_min,
@@ -796,9 +1076,8 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
             String::new()
         };
         format!(
-            "Route {} → {}{}: take {} (~{} min, Rp {}, {}x transfer).{}",
-            res.origin,
-            res.destination,
+            "Route {}{}: take {} (~{} min, Rp {}, {}x transfer).{}",
+            route_title,
             tag_str,
             chain.join(" → "),
             opt.est_total_min,
@@ -813,6 +1092,43 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn test_multi_stop_chained_routes() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let mut a = LocalAssistant::new(None);
+        a.gps_origin = Some("@gps:-6.0405,106.6928|Tokyo Riverside Selatan".to_string());
+
+        let t1 = a.ask(&router, "Mau pergi dari pik terus ke velbak terus ke manggarai");
+        let r1 = t1.route.as_ref().expect("route1");
+        println!("Multi 1: {} | reply: {}", r1.status, t1.reply);
+        assert_eq!(r1.status, "ok");
+        assert_eq!(r1.waypoints.len(), 3);
+        assert!(r1.options[0].transfers_detail.iter().any(|t| t.transfer_type == "waypoint"));
+
+        // Reverse multi-stop!
+        let mut rev = t1.filters.clone();
+        rev.reversed = true;
+        let t_rev = a.apply_filters(&router, rev, "Reverse");
+        let r_rev = t_rev.route.as_ref().expect("rev");
+        println!("Multi Rev: {} | waypoints={:?}", r_rev.status, r_rev.waypoints);
+        assert_eq!(r_rev.status, "ok");
+        assert_eq!(r_rev.waypoints.first(), r1.waypoints.last());
+        assert_eq!(r_rev.waypoints.last(), r1.waypoints.first());
+
+        // No explicit origin -> uses GPS!
+        let mut a2 = LocalAssistant::new(None);
+        a2.gps_origin = Some("@gps:-6.0405,106.6928|Tokyo Riverside Selatan".to_string());
+        let t2 = a2.ask(&router, "Mau ke velbak terus ke manggarai");
+        let r2 = t2.route.as_ref().expect("route2");
+        println!("Multi GPS: {} | waypoints={:?} | reply: {}", r2.status, r2.waypoints, t2.reply);
+        assert_eq!(r2.status, "ok");
+        assert_eq!(r2.waypoints.len(), 3);
+    }
 
     #[test]
     fn test_jabodetabek_suburbs() {

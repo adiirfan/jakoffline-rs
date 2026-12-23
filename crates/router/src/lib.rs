@@ -348,6 +348,8 @@ pub struct RouteResponse {
     pub status: String,
     pub origin: String,
     pub destination: String,
+    #[serde(default)]
+    pub waypoints: Vec<String>,
     pub origin_coord: [f64; 2],
     pub destination_coord: [f64; 2],
     pub query_time: String,
@@ -1508,6 +1510,7 @@ impl TransitRouter {
                     status: "not_found".to_string(),
                     origin: origin.to_string(),
                     destination: destination.to_string(),
+                    waypoints: vec![],
                     origin_coord: [106.827, -6.195],
                     destination_coord: [106.827, -6.195],
                     query_time: query_hhmm,
@@ -1525,6 +1528,7 @@ impl TransitRouter {
                     status: "not_found".to_string(),
                     origin: orig_name,
                     destination: destination.to_string(),
+                    waypoints: vec![],
                     origin_coord: orig_coord,
                     destination_coord: orig_coord,
                     query_time: query_hhmm,
@@ -1716,9 +1720,211 @@ impl TransitRouter {
             status: if chosen.is_empty() { "no_route" } else { "ok" }.to_string(),
             origin: orig_name,
             destination: dest_name,
+            waypoints: vec![],
             origin_coord: orig_coord,
             destination_coord: dest_coord,
             query_time: query_hhmm,
+            warning: None,
+            candidates: vec![],
+            options: chosen,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// Chained multi-stop routing (`A -> B -> C [-> D ...]`) in a single offline request.
+    /// Routes each consecutive segment with advancing WIB departure time and stitches them
+    /// into unified `RouteOption`s with explicit `"waypoint"` stopover markers.
+    pub fn find_multi_route(&self, waypoints: &[String], opts: &RouteQueryOptions) -> RouteResponse {
+        let t0 = Instant::now();
+        if waypoints.len() < 2 {
+            return RouteResponse {
+                status: "not_found".to_string(),
+                origin: waypoints.first().cloned().unwrap_or_default(),
+                destination: String::new(),
+                waypoints: vec![],
+                origin_coord: [106.827, -6.195],
+                destination_coord: [106.827, -6.195],
+                query_time: parse_time_str(opts.time_str.as_deref()).1,
+                warning: Some("Need at least 2 places for a route.".to_string()),
+                candidates: vec![],
+                options: vec![],
+                elapsed_ms: 0.0,
+            };
+        }
+        if waypoints.len() == 2 {
+            return self.find_route(&waypoints[0], &waypoints[1], opts);
+        }
+
+        let capped = &waypoints[..waypoints.len().min(5)];
+        let (mut cur_sec, start_hhmm) = parse_time_str(opts.time_str.as_deref());
+        let mut segs: Vec<RouteResponse> = Vec::with_capacity(capped.len() - 1);
+
+        for i in 0..(capped.len() - 1) {
+            let mut seg_opts = opts.clone();
+            seg_opts.time_str = Some(format!("{:02}:{:02}", (cur_sec / 3600) % 24, (cur_sec % 3600) / 60));
+            // Do not pass full multi-stop exclude_combos into individual segments
+            seg_opts.exclude_combos.clear();
+            let seg = self.find_route(&capped[i], &capped[i + 1], &seg_opts);
+            if seg.status != "ok" || seg.options.is_empty() {
+                return RouteResponse {
+                    status: seg.status,
+                    origin: segs.first().map(|s| s.origin.clone()).unwrap_or_else(|| capped[0].clone()),
+                    destination: capped.last().cloned().unwrap_or_default(),
+                    waypoints: vec![],
+                    origin_coord: segs.first().map(|s| s.origin_coord).unwrap_or(seg.origin_coord),
+                    destination_coord: seg.destination_coord,
+                    query_time: start_hhmm,
+                    warning: Some(seg.warning.unwrap_or_else(|| {
+                        format!("Could not route segment '{}' → '{}'.", capped[i], capped[i + 1])
+                    })),
+                    candidates: seg.candidates,
+                    options: vec![],
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            cur_sec += seg.options[0].est_total_min * 60 + 300;
+            segs.push(seg);
+        }
+
+        let mut wp_names: Vec<String> = Vec::with_capacity(segs.len() + 1);
+        wp_names.push(segs[0].origin.clone());
+        for s in &segs {
+            wp_names.push(s.destination.clone());
+        }
+
+        // Build up to 3 distinct stitched combinations across segments
+        let mut index_plans: Vec<Vec<usize>> = vec![vec![0; segs.len()]];
+        for s_idx in (0..segs.len()).rev() {
+            if segs[s_idx].options.len() > 1 {
+                let mut plan = vec![0; segs.len()];
+                plan[s_idx] = 1;
+                if !index_plans.contains(&plan) {
+                    index_plans.push(plan);
+                }
+            }
+        }
+        for s_idx in (0..segs.len()).rev() {
+            if segs[s_idx].options.len() > 2 && index_plans.len() < 4 {
+                let mut plan = vec![0; segs.len()];
+                plan[s_idx] = 2;
+                if !index_plans.contains(&plan) {
+                    index_plans.push(plan);
+                }
+            }
+        }
+
+        let excl: HashSet<Vec<String>> = opts
+            .exclude_combos
+            .iter()
+            .map(|c| c.iter().map(|r| r.to_lowercase()).collect())
+            .collect();
+
+        let stitch_plan = |plan: &[usize]| -> RouteOption {
+            let mut legs: Vec<RouteLeg> = Vec::new();
+            let mut transfers_detail: Vec<TransferDetail> = Vec::new();
+            let mut total_min = 0i32;
+            let mut total_fare = 0i64;
+
+            for (si, seg) in segs.iter().enumerate() {
+                let opt = &seg.options[plan[si].min(seg.options.len() - 1)];
+                let leg_offset = legs.len();
+                total_min += opt.est_total_min;
+                total_fare += opt.est_fare_idr;
+
+                if si > 0 && !legs.is_empty() && !opt.legs.is_empty() {
+                    let prev_leg = legs.last().unwrap();
+                    let next_leg = &opt.legs[0];
+                    let prev_end = prev_leg.alight_coord;
+                    let next_start = next_leg.board_coord;
+                    let wm = haversine_m(prev_end[1], prev_end[0], next_start[1], next_start[0]).round() as i32;
+                    let wmin = if wm > 30 { ((wm as f64 / 72.0).ceil() as i32).max(1) } else { 0 };
+                    let stopover_name = segs[si - 1].destination.clone();
+                    let note = if wm > 35 {
+                        format!("walk {} m to {} → {}", wm, next_leg.board_stop, seg.destination)
+                    } else {
+                        format!("continue → {}", seg.destination)
+                    };
+                    transfers_detail.push(TransferDetail {
+                        after_leg: leg_offset,
+                        from_stop: stopover_name,
+                        to_stop: next_leg.board_stop.clone(),
+                        from_stop_type: prev_leg.alight_stop_type.clone(),
+                        to_stop_type: next_leg.board_stop_type.clone(),
+                        walk_m: wm,
+                        walk_min: wmin,
+                        transfer_type: "waypoint".to_string(),
+                        tap_note: note,
+                        from_coord: segs[si - 1].destination_coord,
+                        to_coord: next_start,
+                    });
+                }
+
+                for l in &opt.legs {
+                    legs.push(l.clone());
+                }
+                for td in &opt.transfers_detail {
+                    let mut shifted = td.clone();
+                    shifted.after_leg += leg_offset;
+                    transfers_detail.push(shifted);
+                }
+            }
+
+            let walk_start = segs[0].options[plan[0].min(segs[0].options.len() - 1)].walk_start.clone();
+            let last_i = segs.len() - 1;
+            let walk_end = segs[last_i].options[plan[last_i].min(segs[last_i].options.len() - 1)].walk_end.clone();
+
+            RouteOption {
+                option: 1,
+                transfers: legs.len().saturating_sub(1),
+                est_total_min: total_min,
+                est_fare_idr: total_fare,
+                fare_note: Some(format!(
+                    "Multi-stop ({} segments: {}). Est. total Rp {}.",
+                    segs.len(),
+                    wp_names.join(" → "),
+                    total_fare
+                )),
+                walk_start,
+                legs,
+                transfers_detail,
+                walk_end,
+            }
+        };
+
+        let mut all_opts: Vec<RouteOption> = Vec::new();
+        let mut seen_combos: HashSet<Vec<String>> = HashSet::new();
+        for plan in &index_plans {
+            let opt = stitch_plan(plan);
+            let combo: Vec<String> = opt.legs.iter().map(|l| l.route.to_lowercase()).collect();
+            if seen_combos.insert(combo) {
+                all_opts.push(opt);
+            }
+        }
+
+        let mut chosen: Vec<RouteOption> = all_opts
+            .iter()
+            .filter(|o| {
+                let c: Vec<String> = o.legs.iter().map(|l| l.route.to_lowercase()).collect();
+                !excl.contains(&c)
+            })
+            .take(3)
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
+            chosen = all_opts.into_iter().take(3).collect();
+        }
+        for (i, o) in chosen.iter_mut().enumerate() {
+            o.option = i + 1;
+        }
+
+        RouteResponse {
+            status: "ok".to_string(),
+            origin: segs[0].origin.clone(),
+            destination: segs.last().unwrap().destination.clone(),
+            waypoints: wp_names,
+            origin_coord: segs[0].origin_coord,
+            destination_coord: segs.last().unwrap().destination_coord,
+            query_time: start_hhmm,
             warning: None,
             candidates: vec![],
             options: chosen,

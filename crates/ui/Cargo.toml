@@ -10,4 +10,6 @@ holo-glass-platform.workspace = true
 jak-router = { path = "../router" }
 jak-map = { path = "../map" }
 jak-llm = { path = "../llm" }
+serde.workspace = true
+serde_json.workspace = true
 wgpu.workspace = true
