@@ -321,11 +321,13 @@ int jak_llama_complete(
     llama_sampler_reset(h->smpl);
 
     // stop_on_tool_close: 2 = ultra-fast tool boilerplate jump mode (prefill <parameter=origin>\n,
-    // jump directly to <parameter=destination>\n after origin newline, stop right after destination).
-    const bool fast_jump = (stop_on_tool_close == 2);
+    // jump directly to <parameter=destination>\n after origin newline, then peek 1 token after
+    // destination: stop immediately if </function>, or continue decoding if <parameter=waypoints>/time/brt_only!).
+    bool fast_jump = (stop_on_tool_close == 2);
     static const char * kOriginPrefix = "<tool_call>\n<function=find_route>\n<parameter=origin>\n";
     static const char * kDestJump     = "\n</parameter>\n<parameter=destination>\n";
-    static const char * kToolClose    = "\n</parameter>\n</function>\n</tool_call>";
+    static const char * kParamEnd     = "\n</parameter>\n";
+    static const char * kFnClose      = "</function>\n</tool_call>";
 
     std::string full_prompt(prompt);
     if (fast_jump) {
@@ -397,11 +399,17 @@ int jak_llama_complete(
     cur_field.reserve(64);
 
     std::vector<llama_token> dest_jump_toks;
+    std::vector<llama_token> param_end_toks;
     if (fast_jump) {
         int nj = -llama_tokenize(vocab, kDestJump, (int32_t) std::strlen(kDestJump), nullptr, 0, false, true);
         if (nj > 0) {
             dest_jump_toks.resize((size_t) nj);
             llama_tokenize(vocab, kDestJump, (int32_t) std::strlen(kDestJump), dest_jump_toks.data(), nj, false, true);
+        }
+        int ne = -llama_tokenize(vocab, kParamEnd, (int32_t) std::strlen(kParamEnd), nullptr, 0, false, true);
+        if (ne > 0) {
+            param_end_toks.resize((size_t) ne);
+            llama_tokenize(vocab, kParamEnd, (int32_t) std::strlen(kParamEnd), param_end_toks.data(), ne, false, true);
         }
     }
 
@@ -452,10 +460,54 @@ int jak_llama_complete(
                     }
                     continue;
                 } else {
-                    // Destination finished — stop immediately without decoding 12 closing XML tokens!
+                    // Destination finished — batch-decode "\n</parameter>\n" and peek 1 token:
+                    // if next token closes </function>, stop immediately (same speed as v1!);
+                    // if next token starts another <parameter=... (e.g. waypoints/time/brt_only), switch to normal decode!
                     out.append(cur_field);
-                    out.append(kToolClose);
-                    break;
+                    out.append(kParamEnd);
+                    cur_field.clear();
+
+                    std::vector<llama_token> ebatch;
+                    if (end_pos > 0) {
+                        std::string partial = piece_str.substr(0, end_pos) + kParamEnd;
+                        int npe = -llama_tokenize(vocab, partial.c_str(), (int32_t) partial.size(), nullptr, 0, false, true);
+                        if (npe > 0) {
+                            ebatch.resize((size_t) npe);
+                            llama_tokenize(vocab, partial.c_str(), (int32_t) partial.size(), ebatch.data(), npe, false, true);
+                        }
+                    } else {
+                        ebatch = param_end_toks;
+                    }
+                    bool has_extra_param = false;
+                    if (!ebatch.empty() && decode_tokens_at(h->ctx, h->n_batch, ebatch.data(), (int) ebatch.size(), cur_pos)) {
+                        cur_pos += (int) ebatch.size();
+                        llama_token peek_tok = llama_sampler_sample(h->smpl, h->ctx, -1);
+                        if (!llama_vocab_is_eog(vocab, peek_tok)) {
+                            char pbuf[128];
+                            int pn = llama_token_to_piece(vocab, peek_tok, pbuf, (int) sizeof(pbuf), 0, true);
+                            std::string pstr(pn > 0 ? pbuf : "", pn > 0 ? (size_t) pn : 0);
+                            if (pstr.find("</") == std::string::npos && pstr.find("function") == std::string::npos) {
+                                // Model wants to emit an extra parameter (e.g. <parameter=waypoints>)!
+                                has_extra_param = true;
+                                fast_jump = false;
+                                out.append(pstr);
+                                next.n_tokens = 1;
+                                next.token[0] = peek_tok;
+                                next.pos[0] = cur_pos++;
+                                next.n_seq_id[0] = 1;
+                                next.seq_id[0][0] = 0;
+                                next.logits[0] = 1;
+                                if (llama_decode(h->ctx, next) != 0) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!has_extra_param) {
+                        out.append(kFnClose);
+                        break;
+                    }
+                    continue;
                 }
             }
             cur_field.append(piece_str);

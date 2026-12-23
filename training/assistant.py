@@ -42,6 +42,7 @@ TOOLS = [
                 "properties": {
                     "origin": {"type": "string", "description": "Start place, stop, or station."},
                     "destination": {"type": "string", "description": "End place, stop, or station."},
+                    "waypoints": {"type": "string", "description": "Optional intermediate stopover(s) separated by | in order (for multi-stop trips)."},
                     "time": {"type": "string", "description": "Optional 24h HH:MM if mentioned."},
                     "brt_only": {"type": "boolean", "description": "True for TransJakarta BRT corridors only."},
                 },
