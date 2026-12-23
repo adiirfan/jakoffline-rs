@@ -815,6 +815,33 @@ impl TransitRouter {
     }
 
     fn resolve_place(&self, query: &str) -> Result<(String, [f64; 2], Option<String>, Vec<SeedStop>), Vec<String>> {
+        // Live GPS coordinate token: "@gps:<lat>,<lon>|<optional_label>"
+        // Routes directly from the user's actual GPS coordinates instead of snapping to the nearest stop first,
+        // so walking distances reflect where the user actually stands (e.g. Shelter PIK 2 vs Mega Kuningan PIK 2).
+        if let Some(rest) = query.trim().strip_prefix("@gps:") {
+            let (coords_part, label_part) = match rest.split_once('|') {
+                Some((c, l)) => (c.trim(), l.trim()),
+                None => (rest.trim(), ""),
+            };
+            if let Some((lat_s, lon_s)) = coords_part.split_once(',') {
+                if let (Ok(lat), Ok(lon)) = (lat_s.trim().parse::<f64>(), lon_s.trim().parse::<f64>()) {
+                    let mut seeds = self.seeds_around(lat, lon);
+                    if seeds.is_empty() {
+                        seeds = self.seeds_around_wide(lat, lon, 7500.0).into_values().collect();
+                    }
+                    if seeds.is_empty() {
+                        return Err(vec![]);
+                    }
+                    let display = if label_part.is_empty() {
+                        "My Location".to_string()
+                    } else {
+                        format!("My Location ({label_part})")
+                    };
+                    return Ok((display, [lon, lat], None, seeds));
+                }
+            }
+        }
+
         let (q, mode_pref) = extract_mode_pref(query);
         let q_stripped = strip_generic_prefix(&q);
         if q.is_empty() {
@@ -968,8 +995,14 @@ impl TransitRouter {
         let mut round_cost: Vec<HashMap<String, f64>> = vec![HashMap::new(); max_legs + 1];
         let mut round_parent: Vec<HashMap<String, Parent>> = vec![HashMap::new(); max_legs + 1];
 
+        // Pedestrian walk reluctance (2.4x): prefer boarding a closer stop over walking further
+        // down the road just to "race the bus" to the next stop (e.g. Shelter PIK 2 vs Mega Kuningan PIK 2).
+        let walk_rank_cost = |walk_m: i32, walk_sec: i32| -> f64 {
+            (walk_sec as f64) * 2.4 + ((walk_m - 600).max(0) as f64) * 2.0
+        };
+
         for (sid, seed) in orig_seeds {
-            let walk_cost = seed.walk_sec as f64 + ((seed.walk_m - 600).max(0) as f64) * 1.5;
+            let walk_cost = walk_rank_cost(seed.walk_m, seed.walk_sec);
             round_cost[0].insert(sid.clone(), walk_cost + seed.cross_mode_pen);
             round_parent[0].insert(
                 sid.clone(),
@@ -1087,7 +1120,7 @@ impl TransitRouter {
 
             for sid in &improved {
                 if let Some(ds) = dest_seeds.get(sid) {
-                    let walk_c = ds.walk_sec as f64 + ((ds.walk_m - 600).max(0) as f64) * 1.5;
+                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec);
                     dest_cands.push((cur_cost[sid] + walk_c + ds.cross_mode_pen, r, sid.clone()));
                 }
             }
@@ -1118,7 +1151,7 @@ impl TransitRouter {
                                 );
                                 next_marked.insert(to_sid.clone());
                                 if let Some(ds) = dest_seeds.get(to_sid) {
-                                    let walk_c = ds.walk_sec as f64 + ((ds.walk_m - 600).max(0) as f64) * 1.5;
+                                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec);
                                     dest_cands.push((wc + walk_c + ds.cross_mode_pen, r, to_sid.clone()));
                                 }
                             }
@@ -1635,10 +1668,15 @@ impl TransitRouter {
             }
             let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
             let extra_fare_units = ((j.est_fare_idr - 3500).max(0) as f64) / 3500.0;
+            // Apply consistent pedestrian walk reluctance in outer ranking too so a closer stop
+            // (e.g. Shelter PIK 2 at 397 m) beats walking further to the next stop (Mega Kuningan PIK 2 at 525 m).
+            let walk_pen_min = (j.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0)
+                + j.walk_end.as_ref().map(|w| w.walk_m).unwrap_or(0)) as f64
+                * 0.018;
             let sc = if opts.preference == "cheapest" {
-                j.est_fare_idr as f64 * 0.03 + j.est_total_min as f64 * 0.5 + j.transfers as f64 * 6.0 + overlap_pen * 0.5
+                j.est_fare_idr as f64 * 0.03 + j.est_total_min as f64 * 0.5 + j.transfers as f64 * 6.0 + walk_pen_min * 0.5 + overlap_pen * 0.5
             } else {
-                j.est_total_min as f64 + j.transfers as f64 * 10.0 + extra_fare_units * 10.0 + overlap_pen
+                j.est_total_min as f64 + j.transfers as f64 * 10.0 + extra_fare_units * 10.0 + walk_pen_min + overlap_pen
             };
             let sig: Vec<(String, String, String)> = j.legs.iter().map(|l| (l.route.clone(), l.board_stop.clone(), l.alight_stop.clone())).collect();
             if by_sig.get(&sig).map(|(p, _)| sc < *p).unwrap_or(true) {
@@ -1686,5 +1724,60 @@ impl TransitRouter {
             options: chosen,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_closer_shelter_pik2_over_mega_kuningan() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.exists() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("open db");
+        let opts = RouteQueryOptions {
+            time_str: Some("16:04".to_string()),
+            ..Default::default()
+        };
+
+        // 1) Explicit Tokyo Riverside Selatan -> Velbak
+        let res1 = router.find_route("Tokyo Riverside Selatan", "Velbak", &opts);
+        assert_eq!(res1.status, "ok");
+        let opt1 = &res1.options[0];
+        println!(
+            "Stop origin: walk={:?} board={} route={}",
+            opt1.walk_start.as_ref().map(|w| w.walk_m),
+            opt1.legs[0].board_stop,
+            opt1.legs[0].route
+        );
+        assert_eq!(opt1.legs[0].board_stop, "Shelter PIK 2");
+
+        // 2) True GPS inside Tokyo Riverside Apartments -> Velbak
+        let res2 = router.find_route("@gps:-6.0405,106.6928|Tokyo Riverside Selatan", "Velbak", &opts);
+        assert_eq!(res2.status, "ok");
+        let opt2 = &res2.options[0];
+        println!(
+            "GPS origin ({}): walk={:?} board={} route={}",
+            res2.origin,
+            opt2.walk_start.as_ref().map(|w| w.walk_m),
+            opt2.legs[0].board_stop,
+            opt2.legs[0].route
+        );
+        assert_eq!(opt2.legs[0].board_stop, "Shelter PIK 2");
+        assert!(opt2.walk_start.as_ref().unwrap().walk_m < 450);
+
+        // 3) Tokyo Riverside Selatan -> Stasiun Gondangdia
+        let res3 = router.find_route("Tokyo Riverside Selatan", "Stasiun Gondangdia", &opts);
+        assert_eq!(res3.status, "ok");
+        println!(
+            "Gondangdia: walk={:?} board={} route={}",
+            res3.options[0].walk_start.as_ref().map(|w| w.walk_m),
+            res3.options[0].legs[0].board_stop,
+            res3.options[0].legs[0].route
+        );
+        assert_eq!(res3.options[0].legs[0].board_stop, "Shelter PIK 2");
     }
 }

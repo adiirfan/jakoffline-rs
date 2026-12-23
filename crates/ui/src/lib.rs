@@ -815,7 +815,7 @@ impl JakApp {
         let near = self.router.nearest_stops_at(lat, lon, 1);
         if let Some(st) = near.first() {
             self.gps_nearest_label = Some(format!("{} [{}] ({}m)", st.name, st.stop_type, st.distance_m));
-            let _ = self.ai_tx.send(AiReq::SetGpsOrigin(st.name.clone()));
+            let _ = self.ai_tx.send(AiReq::SetGpsOrigin(format!("@gps:{lat:.6},{lon:.6}|{}", st.name)));
         } else {
             self.gps_nearest_label = Some("GPS Outside Jakarta".to_string());
         }
@@ -1039,7 +1039,7 @@ impl JakApp {
                     self.last_camera_move = Instant::now();
                     let near = self.router.nearest_stops_at(lat, lon, 1);
                     if let Some(st) = near.first() {
-                        let _ = self.ai_tx.send(AiReq::SetGpsOrigin(st.name.clone()));
+                        let _ = self.ai_tx.send(AiReq::SetGpsOrigin(format!("@gps:{lat:.6},{lon:.6}|{}", st.name)));
                     }
                 }
             }

@@ -202,8 +202,8 @@ impl LocalAssistant {
         let opts = self.build_query_options(None);
         let res = router.find_route(&orig, &dest, &opts);
         self.record_shown(&res);
-        self.last_origin = Some(res.origin.clone());
-        self.last_destination = Some(res.destination.clone());
+        self.last_origin = Some(if orig.starts_with("@gps:") { orig } else { res.origin.clone() });
+        self.last_destination = Some(if dest.starts_with("@gps:") { dest } else { res.destination.clone() });
 
         let reply = format_detailed_reply(&res, false, &self.filters);
         AssistantTurn {
@@ -387,10 +387,10 @@ impl LocalAssistant {
         }
 
         let final_orig = if orig.is_empty() {
-            self.last_origin
-                .clone()
-                .or_else(|| self.gps_origin.clone())
-                .unwrap_or_default()
+            match &self.last_origin {
+                Some(lo) if !lo.starts_with("@gps:") => lo.clone(),
+                _ => self.gps_origin.clone().or_else(|| self.last_origin.clone()).unwrap_or_default(),
+            }
         } else {
             orig
         };
@@ -454,10 +454,12 @@ impl LocalAssistant {
 
         let res = router.find_route(&final_orig, &final_dest, &opts);
         if res.status == "ok" {
-            self.base_origin = Some(res.origin.clone());
-            self.base_destination = Some(res.destination.clone());
-            self.last_origin = Some(res.origin.clone());
-            self.last_destination = Some(res.destination.clone());
+            let stored_orig = if final_orig.starts_with("@gps:") { final_orig.clone() } else { res.origin.clone() };
+            let stored_dest = if final_dest.starts_with("@gps:") { final_dest.clone() } else { res.destination.clone() };
+            self.base_origin = Some(stored_orig.clone());
+            self.base_destination = Some(stored_dest.clone());
+            self.last_origin = Some(stored_orig);
+            self.last_destination = Some(stored_dest);
             self.record_shown(&res);
         }
 
@@ -491,9 +493,9 @@ impl LocalAssistant {
         p.push_str("\n\n");
         p.push_str(SYSTEM_PROMPT);
         if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
-            p.push_str(&format!("\nPrior route: origin=\"{lo}\", destination=\"{ld}\"."));
+            p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
         } else if let Some(go) = &self.gps_origin {
-            p.push_str(&format!("\nUser GPS nearest stop: \"{go}\"."));
+            p.push_str(&format!("\nUser GPS nearest stop: \"{}\".", gps_label(go)));
         }
         p.push_str("<|im_end|>\n");
 
@@ -541,6 +543,14 @@ impl LocalAssistant {
         if o.eq_ignore_ascii_case(&d) || o.is_empty() {
             if let Some(po) = self.last_origin.as_ref().or(self.gps_origin.as_ref()) {
                 o = po.clone();
+            }
+        } else if let Some(go) = &self.gps_origin {
+            let lbl = gps_label(go);
+            if !lbl.is_empty()
+                && o.eq_ignore_ascii_case(lbl)
+                && !user_text.to_lowercase().contains(&lbl.to_lowercase())
+            {
+                o = go.clone();
             }
         }
         let time_opt = params.get("time").map(|s| s.trim().to_string()).filter(|s| s.contains(':'));
@@ -638,6 +648,14 @@ impl LocalAssistant {
             }
         }
         (self.last_origin.clone().or_else(|| self.gps_origin.clone()).unwrap_or_default(), text.trim_end_matches('?').to_string())
+    }
+}
+
+fn gps_label(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("@gps:") {
+        rest.split_once('|').map(|(_, l)| l.trim()).filter(|l| !l.is_empty()).unwrap_or("My Location")
+    } else {
+        s
     }
 }
 

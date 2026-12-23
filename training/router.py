@@ -125,8 +125,8 @@ def extract_mode_pref(text: str) -> tuple[str, str | None]:
 
 
 def walk_rank_cost(walk_m: int, walk_sec: int) -> float:
-    """Apply discomfort penalty in optimization cost for walks longer than 600 m."""
-    return float(walk_sec) + max(0, walk_m - 600) * 1.5
+    """Apply pedestrian walk reluctance (2.4x) and extra discomfort beyond 600 m."""
+    return float(walk_sec) * 2.4 + max(0, walk_m - 600) * 2.0
 
 
 def strip_generic_prefix(norm: str) -> str:
