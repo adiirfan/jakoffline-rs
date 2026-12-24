@@ -1423,6 +1423,123 @@ impl JakApp {
         DIRS[idx]
     }
 
+    /// Font-independent geometric vector turn-by-turn arrow icon (works identically on iOS, Android & Linux
+    /// even when system fonts omit Unicode turn arrows like ↰/↱/↺).
+    fn draw_nav_turn_icon(batch: &mut Batch, gl: &Gl, renderer: &mut Renderer, r: Rect, arrow: &str, dp: f32) {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        // r.w is already in physical pixels (e.g. 48*dp), so `s` is already scaled by `dp`!
+        let s = (r.w.min(r.h) / 48.0).max(0.45 * dp);
+        let w = 3.4 * s;
+        let col = Rgba::hex(0xFFFFFF);
+        let r_stroke = w * 0.52;
+        let seg = |b: &mut Batch, x0: f32, y0: f32, x1: f32, y1: f32| {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len = dx.hypot(dy);
+            let steps = ((len / (r_stroke * 0.45)).ceil() as i32).clamp(1, 32);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                b.circle(x0 + dx * t, y0 + dy * t, r_stroke, col);
+            }
+        };
+        let head = |b: &mut Batch, tx: f32, ty: f32, dx: f32, dy: f32| {
+            let len = dx.hypot(dy).max(1e-4);
+            let ux = dx / len;
+            let uy = dy / len;
+            let px = -uy;
+            let py = ux;
+            let al = 8.4 * s;
+            let aw = 7.2 * s;
+            seg(b, tx, ty, tx - ux * al + px * aw, ty - uy * al + py * aw);
+            seg(b, tx, ty, tx - ux * al - px * aw, ty - uy * al - py * aw);
+        };
+        match arrow {
+            "↑" => {
+                let y0 = cy + 12.0 * s;
+                let y1 = cy - 11.0 * s;
+                seg(batch, cx, y0, cx, y1);
+                head(batch, cx, y1, 0.0, -1.0);
+            }
+            "↰" => {
+                let sx = cx + 6.5 * s;
+                let sy0 = cy + 12.0 * s;
+                let sy1 = cy - 4.0 * s;
+                let tx = cx - 10.5 * s;
+                seg(batch, sx, sy0, sx, sy1);
+                seg(batch, sx, sy1, tx, sy1);
+                head(batch, tx, sy1, -1.0, 0.0);
+            }
+            "↱" => {
+                let sx = cx - 6.5 * s;
+                let sy0 = cy + 12.0 * s;
+                let sy1 = cy - 4.0 * s;
+                let tx = cx + 10.5 * s;
+                seg(batch, sx, sy0, sx, sy1);
+                seg(batch, sx, sy1, tx, sy1);
+                head(batch, tx, sy1, 1.0, 0.0);
+            }
+            "↖" => {
+                let sx = cx + 4.0 * s;
+                let sy0 = cy + 12.0 * s;
+                let sy1 = cy + 1.0 * s;
+                let tx = cx - 9.0 * s;
+                let ty = cy - 11.0 * s;
+                seg(batch, sx, sy0, sx, sy1);
+                seg(batch, sx, sy1, tx, ty);
+                head(batch, tx, ty, tx - sx, ty - sy1);
+            }
+            "↗" => {
+                let sx = cx - 4.0 * s;
+                let sy0 = cy + 12.0 * s;
+                let sy1 = cy + 1.0 * s;
+                let tx = cx + 9.0 * s;
+                let ty = cy - 11.0 * s;
+                seg(batch, sx, sy0, sx, sy1);
+                seg(batch, sx, sy1, tx, ty);
+                head(batch, tx, ty, tx - sx, ty - sy1);
+            }
+            "↺" => {
+                let rx = cx + 6.5 * s;
+                let lx = cx - 6.5 * s;
+                let top = cy - 10.0 * s;
+                let bot = cy + 11.0 * s;
+                let tip_y = cy + 7.5 * s;
+                seg(batch, rx, bot, rx, top);
+                seg(batch, rx, top, lx, top);
+                seg(batch, lx, top, lx, tip_y);
+                head(batch, lx, tip_y, 0.0, 1.0);
+            }
+            "⇄" => {
+                let y1 = cy - 5.0 * s;
+                let y2 = cy + 5.0 * s;
+                let x0 = cx - 10.0 * s;
+                let x1 = cx + 10.0 * s;
+                seg(batch, x0, y1, x1, y1);
+                head(batch, x1, y1, 1.0, 0.0);
+                seg(batch, x1, y2, x0, y2);
+                head(batch, x0, y2, -1.0, 0.0);
+            }
+            "✓" => {
+                let p0 = (cx - 10.0 * s, cy + 1.0 * s);
+                let p1 = (cx - 2.5 * s, cy + 8.5 * s);
+                let p2 = (cx + 11.0 * s, cy - 8.0 * s);
+                seg(batch, p0.0, p0.1, p1.0, p1.1);
+                seg(batch, p1.0, p1.1, p2.0, p2.1);
+            }
+            "★" => {
+                batch.circle(cx, cy - 2.0 * s, 9.5 * s, col);
+                batch.circle(cx, cy - 2.0 * s, 4.2 * s, Rgba::hex(0x065F46));
+                seg(batch, cx, cy + 6.5 * s, cx, cy + 12.5 * s);
+            }
+            _ => {
+                let em = 21.0 * s;
+                let tw = renderer.measure(arrow, em, r.w - 4.0 * dp, Weight::Bold);
+                renderer.text(gl, batch, arrow, r.x + (r.w - tw) * 0.5, r.y + r.h * 0.69, em, r.w - 4.0 * dp, col, Weight::Bold);
+            }
+        }
+    }
+
     /// Google Maps–style Full-Screen Navigation Mode:
     /// - Close-up street-level vector view (`z=17.9`) with Heading-Up rotation & building footprints
     /// - Glowing Google-blue walking ribbon with directional white chevrons
@@ -1611,21 +1728,10 @@ impl JakApp {
         ui_batch.rect_tb(hdr_sub_r, hdr_sub_bg, 0.0, 16.0 * dp);
         ui_batch.outline(hdr_rect, hdr_border, 16.0 * dp, 1.2 * dp);
 
-        // Giant turn arrow badge on left
+        // Giant turn arrow badge on left (font-independent geometric vector icon!)
         let arrow_r = Rect::new(card_x + 12.0 * dp, card_y + (main_h - icon_sz) * 0.5, icon_sz, icon_sz);
         ui_batch.rect(arrow_r, Rgba::hex(0xFFFFFF).with_alpha(0.16), 12.0 * dp);
-        let atw = renderer.measure(banner.arrow, 23.0 * dp, icon_sz - 6.0 * dp, Weight::Bold);
-        renderer.text(
-            gl,
-            &mut ui_batch,
-            banner.arrow,
-            arrow_r.x + (arrow_r.w - atw) * 0.5,
-            arrow_r.y + 33.0 * dp,
-            23.0 * dp,
-            icon_sz - 6.0 * dp,
-            Rgba::hex(0xFFFFFF),
-            Weight::Bold,
-        );
+        Self::draw_nav_turn_icon(&mut ui_batch, gl, renderer, arrow_r, banner.arrow, dp);
 
         // Bold headline + wrapped instruction
         renderer.text(gl, &mut ui_batch, &banner.headline, text_x, card_y + 26.0 * dp, 16.0 * dp, text_w, Rgba::hex(0xFFFFFF), Weight::Bold);
@@ -2224,11 +2330,10 @@ impl JakApp {
             ui_batch.rect(br, b_bg, 14.0 * dp);
             ui_batch.outline(br, b_border, 14.0 * dp, 1.3 * dp);
 
-            // Step icon badge
+            // Step icon badge (font-independent geometric vector icon!)
             let ab = Rect::new(br.x + 9.0 * dp, br.y + 10.0 * dp, 38.0 * dp, 38.0 * dp);
             ui_batch.rect(ab, if banner.is_walk { Rgba::hex(0x2563EB) } else { Rgba::hex(0x059669) }, 11.0 * dp);
-            let atw = renderer.measure(banner.arrow, 17.0 * dp, 34.0 * dp, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, banner.arrow, ab.x + (ab.w - atw) * 0.5, ab.y + 25.0 * dp, 17.0 * dp, 34.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            Self::draw_nav_turn_icon(&mut ui_batch, gl, renderer, ab, banner.arrow, dp);
 
             // Top-right compact Nav + Voice/Mute + Done (delete) controls
             let done_w = 38.0 * dp;
