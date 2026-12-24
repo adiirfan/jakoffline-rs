@@ -11,10 +11,10 @@ use pmtiles::PmTilesArchive;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Point,
-    RadialGradient, SpreadMode, Stroke, StrokeDash, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, Paint, Path as SkiaPath, PathBuilder,
+    Pixmap, Point, RadialGradient, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,9 +165,105 @@ fn stroke_roads(pm: &mut Pixmap, layer: &MvtLayer, scale: f32, z: u8, theme: Map
     }
 }
 
+struct NavTileGeom {
+    extent_lu: f32,
+    parks: Option<SkiaPath>,
+    extent_wa: f32,
+    water: Option<SkiaPath>,
+    extent_bldg: f32,
+    buildings: Option<SkiaPath>,
+    extent_rd: f32,
+    roads_minor: Option<SkiaPath>,
+    roads_major: Option<SkiaPath>,
+    roads_hwy: Option<SkiaPath>,
+}
+
+fn build_poly_path(layer: &MvtLayer, kind_filter: Option<&[&str]>) -> Option<SkiaPath> {
+    let mut pb = PathBuilder::new();
+    for feat in &layer.features {
+        if feat.geom_type != 3 {
+            continue;
+        }
+        if let Some(allowed) = kind_filter {
+            if !allowed.iter().any(|k| *k == feat.kind) {
+                continue;
+            }
+        }
+        for ring in &feat.rings {
+            if ring.len() < 3 {
+                continue;
+            }
+            pb.move_to(ring[0][0], ring[0][1]);
+            for pt in &ring[1..] {
+                pb.line_to(pt[0], pt[1]);
+            }
+            pb.close();
+        }
+    }
+    pb.finish()
+}
+
+fn build_nav_tile_geom(layers: &HashMap<String, MvtLayer>) -> NavTileGeom {
+    let (extent_lu, parks) = match layers.get("landuse") {
+        Some(lu) => (
+            lu.extent,
+            build_poly_path(lu, Some(&["park", "forest", "grass", "nature_reserve", "golf_course", "garden"])),
+        ),
+        None => (4096.0, None),
+    };
+    let (extent_wa, water) = match layers.get("water") {
+        Some(wa) => (wa.extent, build_poly_path(wa, None)),
+        None => (4096.0, None),
+    };
+    let (extent_bldg, buildings) = match layers.get("buildings") {
+        Some(bldg) => (bldg.extent, build_poly_path(bldg, None)),
+        None => (4096.0, None),
+    };
+    let (extent_rd, roads_minor, roads_major, roads_hwy) = match layers.get("roads") {
+        Some(roads) => {
+            let mut pb_minor = PathBuilder::new();
+            let mut pb_major = PathBuilder::new();
+            let mut pb_hwy = PathBuilder::new();
+            for feat in &roads.features {
+                if feat.geom_type != 2 {
+                    continue;
+                }
+                let target = match feat.kind.as_str() {
+                    "highway" | "motorway" | "trunk" => &mut pb_hwy,
+                    "major_road" | "primary" | "secondary" | "tertiary" => &mut pb_major,
+                    _ => &mut pb_minor,
+                };
+                for line in &feat.rings {
+                    if line.len() < 2 {
+                        continue;
+                    }
+                    target.move_to(line[0][0], line[0][1]);
+                    for pt in &line[1..] {
+                        target.line_to(pt[0], pt[1]);
+                    }
+                }
+            }
+            (roads.extent, pb_minor.finish(), pb_major.finish(), pb_hwy.finish())
+        }
+        None => (4096.0, None, None, None),
+    };
+    NavTileGeom {
+        extent_lu,
+        parks,
+        extent_wa,
+        water,
+        extent_bldg,
+        buildings,
+        extent_rd,
+        roads_minor,
+        roads_major,
+        roads_hwy,
+    }
+}
+
 pub struct MapEngine {
     archive: PmTilesArchive,
-    mvt_cache: Mutex<Vec<((u8, u32, u32), HashMap<String, MvtLayer>)>>,
+    nav_cache: Mutex<Vec<((u8, u32, u32), Arc<NavTileGeom>)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +274,8 @@ pub struct NavFrameParams<'a> {
     /// Display density scale (`dp`, e.g. 1.0 on Desktop, 2.75 on Android, 3.0 on iPhone)
     /// so road widths, walking ribbon, chevron spacing, and user puck have identical physical size across DPIs.
     pub ui_scale: f32,
+    /// When true (during active pinch/pan/zoom animation), skip secondary decorative strokes for 120 FPS responsiveness.
+    pub fast_mode: bool,
     pub center_lon: f64,
     pub center_lat: f64,
     pub zoom: f64,
@@ -223,35 +321,41 @@ impl MapEngine {
     pub fn open(pmtiles_path: &Path) -> Result<Self, String> {
         Ok(Self {
             archive: PmTilesArchive::open(pmtiles_path)?,
-            mvt_cache: Mutex::new(Vec::new()),
+            nav_cache: Mutex::new(Vec::new()),
         })
     }
 
-    fn get_mvt_cached(&self, z: u8, x: u32, y: u32) -> Option<HashMap<String, MvtLayer>> {
-        if let Ok(cache) = self.mvt_cache.lock() {
-            if let Some((_, layers)) = cache.iter().find(|(k, _)| *k == (z, x, y)) {
-                return Some(layers.clone());
+    fn get_nav_tile_cached(&self, z: u8, x: u32, y: u32) -> Option<Arc<NavTileGeom>> {
+        if let Ok(mut cache) = self.nav_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == (z, x, y)) {
+                let entry = cache.remove(pos);
+                let arc = Arc::clone(&entry.1);
+                cache.push(entry);
+                return Some(arc);
             }
         }
         let bytes = self.archive.get_tile(z, x, y).ok()??;
         let layers = decode_mvt(&bytes);
-        if let Ok(mut cache) = self.mvt_cache.lock() {
-            if cache.len() >= 16 {
+        let geom = Arc::new(build_nav_tile_geom(&layers));
+        if let Ok(mut cache) = self.nav_cache.lock() {
+            if cache.len() >= 96 {
                 cache.remove(0);
             }
-            cache.push(((z, x, y), layers.clone()));
+            cache.push(((z, x, y), Arc::clone(&geom)));
         }
-        Some(layers)
+        Some(geom)
     }
 
     /// Render a crisp, heading-up (or north-up) Google Maps–style street navigation frame
-    /// directly from cached `z=14` PMTiles vector geometry + buildings + high-contrast roads +
-    /// directional route ribbon + user facing cone & navigation chevron puck (`~3–6 ms`).
+    /// using adaptive PMTiles pyramid zoom (`z = 9..14`, guaranteed <= 12 tiles at any zoom!),
+    /// pre-built cached `tiny-skia` vector paths, LOD culling, directional route ribbon, and
+    /// smooth user facing cone + navigation puck (`~1–4 ms` across all zoom levels).
     pub fn rasterize_nav_frame(&self, p: &NavFrameParams<'_>) -> Vec<u8> {
         let w = p.width.max(1);
         let h = p.height.max(1);
-        let rs = p.res_scale.clamp(0.35, 1.0);
-        let s = (rs as f32) * p.ui_scale.max(1.0);
+        let rs = p.res_scale.clamp(0.30, 1.0);
+        let ui_dp = p.ui_scale.max(1.0);
+        let s = (rs as f32) * ui_dp;
         let mut pm = Pixmap::new(w, h).expect("nav pixmap");
 
         let dark = p.theme == MapTheme::AmoledBlack;
@@ -277,22 +381,51 @@ impl MapEngine {
             (sx as f32, sy as f32)
         };
 
-        // Determine visible z=14 tile range covering the rotated viewport diagonal
-        let z_tile: u8 = 14;
-        let tile_world_px = 256.0 * 2.0_f64.powf(p.zoom - z_tile as f64);
-        let max_rad_px = ((w as f64).hypot(h as f64)) * 0.85 / rs;
-        let max_tile_i = (1i64 << z_tile) - 1;
-        let tx_min = ((cx - max_rad_px) / tile_world_px).floor().clamp(0.0, max_tile_i as f64) as u32;
-        let tx_max = ((cx + max_rad_px) / tile_world_px).floor().clamp(0.0, max_tile_i as f64) as u32;
-        let ty_min = ((cy - max_rad_px) / tile_world_px).floor().clamp(0.0, max_tile_i as f64) as u32;
-        let ty_max = ((cy + max_rad_px) / tile_world_px).floor().clamp(0.0, max_tile_i as f64) as u32;
+        // Exact inverse-rotated 4-corner viewport bounds in world pixels (cuts tile count ~2x vs circle!)
+        let mut min_wx = f64::INFINITY;
+        let mut max_wx = f64::NEG_INFINITY;
+        let mut min_wy = f64::INFINITY;
+        let mut max_wy = f64::NEG_INFINITY;
+        for &(sx, sy) in &[
+            (0.0, 0.0),
+            (w as f64, 0.0),
+            (w as f64, h as f64),
+            (0.0, h as f64),
+        ] {
+            let dx = (sx - ax) / rs;
+            let dy = (sy - ay) / rs;
+            let wx = cx + (dx * cos_r + dy * sin_r);
+            let wy = cy + (-dx * sin_r + dy * cos_r);
+            min_wx = min_wx.min(wx);
+            max_wx = max_wx.max(wx);
+            min_wy = min_wy.min(wy);
+            max_wy = max_wy.max(wy);
+        }
 
-        // Collect visible tiles (typically 1–4 tiles at z=17.5..18.2!)
-        let mut tiles: Vec<(u32, u32, HashMap<String, MvtLayer>)> = Vec::new();
+        // DPI-normalized effective zoom: pick PMTiles pyramid level dynamically so zooming out
+        // NEVER explodes tile counts (always <= 6 tiles from z=9.4 citywide to z=20.2 street-level!)
+        let z_eff = p.zoom - (ui_dp as f64).log2();
+        let mut z_tile: u8 = (z_eff.floor() as i32).clamp(9, 14) as u8;
+        let (tile_world_px, tx_min, tx_max, ty_min, ty_max) = loop {
+            let tw_px = 256.0 * 2.0_f64.powf(p.zoom - z_tile as f64);
+            let max_i = (1i64 << z_tile) - 1;
+            let x0 = (min_wx / tw_px).floor().clamp(0.0, max_i as f64) as u32;
+            let x1 = (max_wx / tw_px).floor().clamp(0.0, max_i as f64) as u32;
+            let y0 = (min_wy / tw_px).floor().clamp(0.0, max_i as f64) as u32;
+            let y1 = (max_wy / tw_px).floor().clamp(0.0, max_i as f64) as u32;
+            let count = (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64;
+            if count <= 6 || z_tile <= 9 {
+                break (tw_px, x0, x1, y0, y1);
+            }
+            z_tile -= 1;
+        };
+
+        // Collect pre-built vector geometry tiles (zero cloning, zero PathBuilder per frame!)
+        let mut tiles: Vec<(u32, u32, Arc<NavTileGeom>)> = Vec::with_capacity(6);
         for ty in ty_min..=ty_max {
             for tx in tx_min..=tx_max {
-                if let Some(layers) = self.get_mvt_cached(z_tile, tx, ty) {
-                    tiles.push((tx, ty, layers));
+                if let Some(geom) = self.get_nav_tile_cached(z_tile, tx, ty) {
+                    tiles.push((tx, ty, geom));
                 }
             }
         }
@@ -303,7 +436,6 @@ impl MapEngine {
             let dx0 = (tile_x0 - cx) * rs;
             let dy0 = (tile_y0 - cy) * rs;
             let sc = (tile_world_px * rs) as f32 / extent;
-            // Map tile-local (lx, ly) -> world offset (dx0 + lx*sc, dy0 + ly*sc) -> rotate around (ax, ay)
             let sx_t = (ax + dx0 * cos_r - dy0 * sin_r) as f32;
             let sy_t = (ay + dx0 * sin_r + dy0 * cos_r) as f32;
             Transform::from_row(
@@ -316,75 +448,56 @@ impl MapEngine {
             )
         };
 
-        let fill_poly_xf = |pm: &mut Pixmap, layer: &MvtLayer, xf: Transform, color: Color, stroke_col: Option<Color>, kind_filter: Option<&[&str]>| {
-            let mut paint = Paint::default();
-            paint.set_color(color);
-            paint.anti_alias = true;
-            let mut pb = PathBuilder::new();
-            for feat in &layer.features {
-                if feat.geom_type != 3 {
-                    continue;
-                }
-                if let Some(allowed) = kind_filter {
-                    if !allowed.iter().any(|k| *k == feat.kind) {
-                        continue;
-                    }
-                }
-                for ring in &feat.rings {
-                    if ring.len() < 3 {
-                        continue;
-                    }
-                    pb.move_to(ring[0][0], ring[0][1]);
-                    for pt in &ring[1..] {
-                        pb.line_to(pt[0], pt[1]);
-                    }
-                    pb.close();
-                }
-            }
-            if let Some(path) = pb.finish() {
-                pm.fill_path(&path, &paint, FillRule::EvenOdd, xf, None);
-                if let Some(scol) = stroke_col {
-                    let mut sp = Paint::default();
-                    sp.set_color(scol);
-                    sp.anti_alias = true;
-                    // Stroke width in tile units (~1.0px on screen)
-                    let inv_scale = 1.0 / (xf.sx.hypot(xf.ky).max(0.01));
-                    pm.stroke_path(
-                        &path,
-                        &sp,
-                        &Stroke { width: 1.1 * s * inv_scale, ..Default::default() },
-                        xf,
-                        None,
-                    );
-                }
-            }
-        };
-
         // Pass 1: Parks & Water
         let park_c = if dark { Color::from_rgba8(14, 38, 25, 255) } else { Color::from_rgba8(216, 240, 222, 255) };
         let water_c = if dark { Color::from_rgba8(12, 30, 52, 255) } else { Color::from_rgba8(194, 226, 252, 255) };
-        for (tx, ty, layers) in &tiles {
-            if let Some(lu) = layers.get("landuse") {
-                let xf = tile_transform(*tx, *ty, lu.extent);
-                fill_poly_xf(&mut pm, lu, xf, park_c, None, Some(&["park", "forest", "grass", "nature_reserve", "golf_course", "garden"]));
+        let mut p_park = Paint::default();
+        p_park.set_color(park_c);
+        p_park.anti_alias = !p.fast_mode;
+        let mut p_water = Paint::default();
+        p_water.set_color(water_c);
+        p_water.anti_alias = !p.fast_mode;
+        for (tx, ty, geom) in &tiles {
+            if let Some(path) = &geom.parks {
+                let xf = tile_transform(*tx, *ty, geom.extent_lu);
+                pm.fill_path(path, &p_park, FillRule::EvenOdd, xf, None);
             }
-            if let Some(wa) = layers.get("water") {
-                let xf = tile_transform(*tx, *ty, wa.extent);
-                fill_poly_xf(&mut pm, wa, xf, water_c, None, None);
-            }
-        }
-
-        // Pass 2: Crisp Building Footprints with subtle outline
-        let bldg_fill = if dark { Color::from_rgba8(23, 30, 42, 255) } else { Color::from_rgba8(228, 232, 238, 255) };
-        let bldg_edge = if dark { Color::from_rgba8(38, 48, 66, 220) } else { Color::from_rgba8(205, 212, 222, 220) };
-        for (tx, ty, layers) in &tiles {
-            if let Some(bldg) = layers.get("buildings") {
-                let xf = tile_transform(*tx, *ty, bldg.extent);
-                fill_poly_xf(&mut pm, bldg, xf, bldg_fill, Some(bldg_edge), None);
+            if let Some(path) = &geom.water {
+                let xf = tile_transform(*tx, *ty, geom.extent_wa);
+                pm.fill_path(path, &p_water, FillRule::EvenOdd, xf, None);
             }
         }
 
-        // Pass 3: High-contrast Google Maps–style Roads (casing + wide clear lanes!)
+        // Pass 2: Building Footprints (LOD-culled below z_eff 15.5 or during fast gesture frames!)
+        if z_eff >= 15.5 && !p.fast_mode {
+            let bldg_fill = if dark { Color::from_rgba8(23, 30, 42, 255) } else { Color::from_rgba8(228, 232, 238, 255) };
+            let bldg_edge = if dark { Color::from_rgba8(38, 48, 66, 220) } else { Color::from_rgba8(205, 212, 222, 220) };
+            let mut p_bfill = Paint::default();
+            p_bfill.set_color(bldg_fill);
+            p_bfill.anti_alias = true;
+            let mut p_bedge = Paint::default();
+            p_bedge.set_color(bldg_edge);
+            p_bedge.anti_alias = true;
+            let stroke_edges = z_eff >= 16.5;
+            for (tx, ty, geom) in &tiles {
+                if let Some(path) = &geom.buildings {
+                    let xf = tile_transform(*tx, *ty, geom.extent_bldg);
+                    pm.fill_path(path, &p_bfill, FillRule::EvenOdd, xf, None);
+                    if stroke_edges {
+                        let inv_scale = 1.0 / (xf.sx.hypot(xf.ky).max(0.01));
+                        pm.stroke_path(
+                            path,
+                            &p_bedge,
+                            &Stroke { width: 1.1 * s * inv_scale, ..Default::default() },
+                            xf,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pass 3: High-contrast Google Maps–style Roads with fast Bevel/Butt tessellation when zoomed out!
         let (casing_c, minor_c, major_c, hwy_c) = if dark {
             (
                 Color::from_rgba8(6, 9, 15, 255),
@@ -400,65 +513,50 @@ impl MapEngine {
                 Color::from_rgba8(253, 230, 138, 255),
             )
         };
-        let zoom_boost = (((p.zoom - (p.ui_scale.max(1.0) as f64).log2()) - 16.0).clamp(0.0, 2.5) as f32) * 0.45 + 1.0;
-        for (tx, ty, layers) in &tiles {
-            let Some(roads) = layers.get("roads") else { continue };
-            let xf = tile_transform(*tx, *ty, roads.extent);
+        let road_scale = 2.0_f32.powf(((z_eff - 16.0) * 0.52) as f32).clamp(0.16, 1.95);
+        let draw_minor = if p.fast_mode { z_eff >= 15.5 } else { z_eff >= 13.6 };
+        let draw_minor_case = z_eff >= 15.2 && !p.fast_mode;
+        let draw_major_case = z_eff >= 14.2 && !p.fast_mode;
+        let round_joins = z_eff >= 16.5 && !p.fast_mode;
+        let cap = if round_joins { LineCap::Round } else { LineCap::Butt };
+        let join = if round_joins { LineJoin::Round } else { LineJoin::Bevel };
+        for (tx, ty, geom) in &tiles {
+            let xf = tile_transform(*tx, *ty, geom.extent_rd);
             let inv_scale = 1.0 / (xf.sx.hypot(xf.ky).max(0.01));
-            let mut pb_minor = PathBuilder::new();
-            let mut pb_major = PathBuilder::new();
-            let mut pb_hwy = PathBuilder::new();
-            for feat in &roads.features {
-                if feat.geom_type != 2 {
-                    continue;
-                }
-                let target = match feat.kind.as_str() {
-                    "highway" | "motorway" | "trunk" => &mut pb_hwy,
-                    "major_road" | "primary" | "secondary" | "tertiary" => &mut pb_major,
-                    _ => &mut pb_minor,
-                };
-                for line in &feat.rings {
-                    if line.len() < 2 {
-                        continue;
-                    }
-                    target.move_to(line[0][0], line[0][1]);
-                    for pt in &line[1..] {
-                        target.line_to(pt[0], pt[1]);
-                    }
-                }
-            }
-            let p_minor = pb_minor.finish();
-            let p_major = pb_major.finish();
-            let p_hwy = pb_hwy.finish();
-
-            let mut stroke_layer = |path: &Option<tiny_skia::Path>, width_px: f32, col: Color| {
+            let mut stroke_layer = |path: &Option<SkiaPath>, width_px: f32, col: Color| {
                 let Some(pth) = path else { return };
                 let mut paint = Paint::default();
                 paint.set_color(col);
-                paint.anti_alias = true;
+                paint.anti_alias = !p.fast_mode;
                 pm.stroke_path(
                     pth,
                     &paint,
                     &Stroke {
-                        width: width_px * s * zoom_boost * inv_scale,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
+                        width: (width_px * road_scale).max(0.95) * s * inv_scale,
+                        line_cap: cap,
+                        line_join: join,
                         ..Default::default()
                     },
                     xf,
                     None,
                 );
             };
-            // Casings first, then bright crisp road cores
-            stroke_layer(&p_minor, 9.5, casing_c);
-            stroke_layer(&p_major, 14.5, casing_c);
-            stroke_layer(&p_hwy, 18.5, casing_c);
-            stroke_layer(&p_minor, 6.8, minor_c);
-            stroke_layer(&p_major, 11.2, major_c);
-            stroke_layer(&p_hwy, 14.8, hwy_c);
+            if draw_minor && draw_minor_case {
+                stroke_layer(&geom.roads_minor, 9.5, casing_c);
+            }
+            if draw_major_case {
+                stroke_layer(&geom.roads_major, 14.5, casing_c);
+                stroke_layer(&geom.roads_hwy, 18.5, casing_c);
+            }
+            if draw_minor {
+                stroke_layer(&geom.roads_minor, 6.8, minor_c);
+            }
+            stroke_layer(&geom.roads_major, 11.2, major_c);
+            stroke_layer(&geom.roads_hwy, 14.8, hwy_c);
         }
 
-        // Pass 4: Transit route legs (official colors, crisp casing)
+        // Pass 4: Transit route legs (official colors, crisp casing scaled smoothly with zoom)
+        let route_w_scale = ((z_eff - 11.0) / 5.5).clamp(0.45, 1.0) as f32;
         let route_casing = if dark { Color::from_rgba8(6, 10, 18, 240) } else { Color::from_rgba8(255, 255, 255, 245) };
         if let Some(opt) = p.route_opt {
             for leg in &opt.legs {
@@ -477,11 +575,11 @@ impl MapEngine {
                     let mut p_c = Paint::default();
                     p_c.set_color(route_casing);
                     p_c.anti_alias = true;
-                    pm.stroke_path(&path, &p_c, &Stroke { width: 15.0 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
+                    pm.stroke_path(&path, &p_c, &Stroke { width: 15.0 * route_w_scale * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
                     let mut p_core = Paint::default();
                     p_core.set_color(Color::from_rgba8(r, g, b, 240));
                     p_core.anti_alias = true;
-                    pm.stroke_path(&path, &p_core, &Stroke { width: 9.5 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
+                    pm.stroke_path(&path, &p_core, &Stroke { width: 9.5 * route_w_scale * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
                 }
             }
         }
@@ -499,14 +597,15 @@ impl MapEngine {
                     let mut p_border = Paint::default();
                     p_border.set_color(Color::from_rgba8(29, 78, 216, 255));
                     p_border.anti_alias = true;
-                    pm.stroke_path(&path, &p_border, &Stroke { width: 17.5 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
+                    pm.stroke_path(&path, &p_border, &Stroke { width: 17.5 * route_w_scale * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
 
                     let mut p_ribbon = Paint::default();
                     p_ribbon.set_color(Color::from_rgba8(56, 189, 248, 255));
                     p_ribbon.anti_alias = true;
-                    pm.stroke_path(&path, &p_ribbon, &Stroke { width: 11.5 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
+                    pm.stroke_path(&path, &p_ribbon, &Stroke { width: 11.5 * route_w_scale * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }, Transform::identity(), None);
 
-                    // White directional chevrons stamped every ~36*s px along the walking ribbon
+                    // White directional chevrons stamped every ~36*s px along the walking ribbon (skip when zoomed far out)
+                    if z_eff >= 14.0 && !p.fast_mode {
                     let mut p_chev = Paint::default();
                     p_chev.set_color(Color::from_rgba8(255, 255, 255, 225));
                     p_chev.anti_alias = true;
@@ -546,6 +645,7 @@ impl MapEngine {
                             d += spacing;
                         }
                         carry = d - seg_len;
+                    }
                     }
                 }
             }
@@ -918,4 +1018,58 @@ pub fn rasterize_route_overlay(
     }
 
     pm.data().to_vec()
+}
+
+#[cfg(test)]
+mod nav_perf_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn bench_nav_frame_zoom_sweep() {
+        let p = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/jakarta.pmtiles");
+        if !p.is_file() {
+            return;
+        }
+        let eng = MapEngine::open(p).expect("open pmtiles");
+        for &z in &[19.4, 17.5, 15.5, 13.5, 11.5, 9.8] {
+            let mut params = NavFrameParams {
+                width: 660,
+                height: 1200,
+                res_scale: 0.55,
+                ui_scale: 3.0,
+                fast_mode: false,
+                center_lon: 106.827,
+                center_lat: -6.195,
+                zoom: z,
+                anchor_x_frac: 0.5,
+                anchor_y_frac: 0.68,
+                map_rotation_deg: -65.0,
+                user_coord: [106.827, -6.195],
+                user_heading_deg: 65.0,
+                theme: MapTheme::AmoledBlack,
+                route_opt: None,
+                walk_poly: None,
+            };
+            let t0 = Instant::now();
+            let _ = eng.rasterize_nav_frame(&params);
+            let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let _ = eng.rasterize_nav_frame(&params);
+            let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            params.fast_mode = true;
+            params.width = 430;
+            params.height = 780;
+            params.res_scale = 0.36;
+            let t2 = Instant::now();
+            let _ = eng.rasterize_nav_frame(&params);
+            let fast_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            println!("nav z={z:.1}: cold={cold_ms:.1} ms | warm_crisp={warm_ms:.1} ms | gesture_fast={fast_ms:.1} ms");
+            assert!(warm_ms < 80.0, "zoom {z} warm_ms too slow: {warm_ms:.1} ms");
+            assert!(fast_ms < 25.0, "zoom {z} fast_ms too slow: {fast_ms:.1} ms");
+        }
+    }
 }

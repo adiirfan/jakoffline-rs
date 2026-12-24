@@ -25,7 +25,7 @@ use jak_map::{
     lat_to_world_y, lon_to_world_x, nav_project_point, parse_hex_color, rasterize_route_overlay,
     MapEngine, MapTheme, NavFrameParams, PlaceLabel, RasterTile, TileKey,
 };
-use jak_router::{RouteResponse, TransitRouter};
+use jak_router::{RouteOption, RouteResponse, TransitRouter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -111,6 +111,43 @@ enum AiResp {
 
 struct TileQueue {
     stack: Vec<TileKey>, // LIFO so newest zoom level rasterizes first
+    shutdown: bool,
+}
+
+struct NavJob {
+    seq: u64,
+    width: u32,
+    height: u32,
+    res_scale: f64,
+    ui_scale: f32,
+    fast_mode: bool,
+    center_lon: f64,
+    center_lat: f64,
+    zoom: f64,
+    anchor_x_frac: f64,
+    anchor_y_frac: f64,
+    map_rotation_deg: f64,
+    user_coord: [f64; 2],
+    user_heading_deg: f32,
+    theme: MapTheme,
+    route_opt: Option<RouteOption>,
+    walk_poly: Option<Vec<[f64; 2]>>,
+}
+
+struct NavResult {
+    seq: u64,
+    width: u32,
+    height: u32,
+    center_lon: f64,
+    center_lat: f64,
+    zoom: f64,
+    map_rotation_deg: f64,
+    fast_mode: bool,
+    rgba: Vec<u8>,
+}
+
+struct NavWorkerQueue {
+    pending: Option<NavJob>, // 1-slot latest-wins queue: zero backlog during fast pinch/pan!
     shutdown: bool,
 }
 
@@ -251,8 +288,15 @@ pub struct JakApp {
     nav_follow_user: bool,
     nav_smooth_heading: Option<f32>,
     nav_tile: Option<(u32, u32, PageTile)>,
-    nav_last_sig: Option<(u32, u32, i64, i64, i32, i32, i32, bool, usize)>,
+    nav_last_sig: Option<(u32, u32, i64, i64, i32, i32, i32, bool, bool, usize)>,
+    nav_anchor: Option<(f64, f64, f64, f64)>,
+    nav_last_raster: Instant,
+    nav_fast_rendered: bool,
+    nav_dispatched_gen: u64,
+    nav_completed_gen: u64,
     nav_dirty: bool,
+    nav_queue: Arc<(Mutex<NavWorkerQueue>, Condvar)>,
+    nav_rx: Receiver<NavResult>,
     last_dp: f32,
 
     // Safe area & keyboard insets in physical pixels
@@ -347,6 +391,70 @@ impl JakApp {
                     if let Some(k) = key {
                         let rt = eng.rasterize_tile(k, tile_px_for_zoom(k.z));
                         if tx.send((k, rt)).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+
+        // 1b. Spawn 1-slot latest-wins background Navigation Mode vector rasterizer (keeps pinch/zoom at locked 60-120 FPS!)
+        let nav_queue = Arc::new((
+            Mutex::new(NavWorkerQueue {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let (nav_tx, nav_rx) = mpsc::channel::<NavResult>();
+        {
+            let eng = Arc::clone(&map_engine);
+            let nq = Arc::clone(&nav_queue);
+            let _ = std::thread::Builder::new()
+                .name("jak-nav-worker".to_string())
+                .spawn(move || loop {
+                    let job = {
+                        let (lock, cv) = &*nq;
+                        let mut q = lock.lock().unwrap();
+                        while q.pending.is_none() && !q.shutdown {
+                            q = cv.wait(q).unwrap();
+                        }
+                        if q.shutdown {
+                            break;
+                        }
+                        q.pending.take()
+                    };
+                    if let Some(j) = job {
+                        let params = NavFrameParams {
+                            width: j.width,
+                            height: j.height,
+                            res_scale: j.res_scale,
+                            ui_scale: j.ui_scale,
+                            fast_mode: j.fast_mode,
+                            center_lon: j.center_lon,
+                            center_lat: j.center_lat,
+                            zoom: j.zoom,
+                            anchor_x_frac: j.anchor_x_frac,
+                            anchor_y_frac: j.anchor_y_frac,
+                            map_rotation_deg: j.map_rotation_deg,
+                            user_coord: j.user_coord,
+                            user_heading_deg: j.user_heading_deg,
+                            theme: j.theme,
+                            route_opt: j.route_opt.as_ref(),
+                            walk_poly: j.walk_poly.as_deref(),
+                        };
+                        let rgba = eng.rasterize_nav_frame(&params);
+                        let res = NavResult {
+                            seq: j.seq,
+                            width: j.width,
+                            height: j.height,
+                            center_lon: j.center_lon,
+                            center_lat: j.center_lat,
+                            zoom: j.zoom,
+                            map_rotation_deg: j.map_rotation_deg,
+                            fast_mode: j.fast_mode,
+                            rgba,
+                        };
+                        if nav_tx.send(res).is_err() {
                             break;
                         }
                     }
@@ -455,7 +563,14 @@ impl JakApp {
             nav_smooth_heading: None,
             nav_tile: None,
             nav_last_sig: None,
+            nav_anchor: None,
+            nav_last_raster: Instant::now() - Duration::from_secs(1),
+            nav_fast_rendered: false,
+            nav_dispatched_gen: 0,
+            nav_completed_gen: 0,
             nav_dirty: true,
+            nav_queue,
+            nav_rx,
             last_dp: 1.0,
             safe_top: 0.0,
             safe_bottom: 0.0,
@@ -613,12 +728,60 @@ impl JakApp {
             }
         }
 
+        // Upload latest completed background Navigation Mode vector frame (zero UI-thread raster stalls!)
+        let mut latest_nav: Option<NavResult> = None;
+        while let Ok(res) = self.nav_rx.try_recv() {
+            latest_nav = Some(res);
+        }
+        if let Some(res) = latest_nav {
+            let need_alloc = match &self.nav_tile {
+                Some((tw, th, _)) => *tw != res.width || *th != res.height,
+                None => true,
+            };
+            if need_alloc {
+                if let Some((_, _, old)) = self.nav_tile.take() {
+                    gpu::delete_tile(gl, old);
+                }
+                let ft = gpu::frame_tile(gl, res.width, res.height);
+                self.nav_tile = Some((res.width, res.height, ft));
+            }
+            if let Some((_, _, tile)) = &self.nav_tile {
+                gpu::write_frame(gl, tile, res.width, res.height, &res.rgba);
+            }
+            self.nav_anchor = Some((res.center_lon, res.center_lat, res.zoom, res.map_rotation_deg));
+            self.nav_last_raster = Instant::now();
+            self.nav_fast_rendered = res.fast_mode;
+            self.nav_completed_gen = self.nav_completed_gen.max(res.seq);
+            changed = true;
+        }
+
         changed
     }
 
     pub fn wait_tiles(&mut self, gl: &Gl) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.tiles_in_flight.is_empty() && Instant::now() < deadline {
+        while (!self.tiles_in_flight.is_empty() || self.nav_completed_gen < self.nav_dispatched_gen) && Instant::now() < deadline {
+            if self.nav_completed_gen < self.nav_dispatched_gen {
+                if let Ok(res) = self.nav_rx.recv_timeout(Duration::from_millis(40)) {
+                    let need_alloc = match &self.nav_tile {
+                        Some((tw, th, _)) => *tw != res.width || *th != res.height,
+                        None => true,
+                    };
+                    if need_alloc {
+                        if let Some((_, _, old)) = self.nav_tile.take() {
+                            gpu::delete_tile(gl, old);
+                        }
+                        let ft = gpu::frame_tile(gl, res.width, res.height);
+                        self.nav_tile = Some((res.width, res.height, ft));
+                    }
+                    if let Some((_, _, tile)) = &self.nav_tile {
+                        gpu::write_frame(gl, tile, res.width, res.height, &res.rgba);
+                    }
+                    self.nav_anchor = Some((res.center_lon, res.center_lat, res.zoom, res.map_rotation_deg));
+                    self.nav_fast_rendered = res.fast_mode;
+                    self.nav_completed_gen = self.nav_completed_gen.max(res.seq);
+                }
+            }
             if let Ok((key, rt)) = self.tile_rx.recv_timeout(Duration::from_millis(40)) {
                 self.tiles_in_flight.remove(&key);
                 if !self.tile_cache.contains_key(&key) {
@@ -659,7 +822,14 @@ impl JakApp {
                 let diff = (raw - cur + 540.0).rem_euclid(360.0) - 180.0;
                 diff.abs() > 0.6
             });
-            return zoom_animating || hdg_animating || self.nav_dirty;
+            let anchor_stale = self.nav_anchor.is_some_and(|(alon, alat, az, arot)| {
+                (alon - self.center_lon).abs() > 1e-6
+                    || (alat - self.center_lat).abs() > 1e-6
+                    || (az - self.zoom).abs() > 0.01
+                    || (arot - self.current_nav_rotation_deg()).abs() > 0.5
+            });
+            let nav_busy = self.nav_completed_gen < self.nav_dispatched_gen;
+            return zoom_animating || hdg_animating || self.nav_dirty || self.nav_fast_rendered || nav_busy || anchor_stale;
         }
         let tiles_busy = !self.tiles_in_flight.is_empty();
         let overlay_pending = self.overlay_force_rebuild || self.overlay_needs_settled_refresh();
@@ -851,6 +1021,13 @@ impl JakApp {
 
     pub fn set_nav_heading_up(&mut self, heading_up: bool) {
         self.nav_heading_up = heading_up;
+        self.nav_dirty = true;
+    }
+
+    pub fn set_zoom(&mut self, z: f64) {
+        let zc = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = zc;
+        self.target_zoom = zc;
         self.nav_dirty = true;
     }
 
@@ -1126,7 +1303,6 @@ impl JakApp {
         }
         self.zoom = new_zoom;
         self.target_zoom = new_zoom;
-        self.nav_dirty = true;
         self.last_camera_move = Instant::now();
         true
     }
@@ -1192,7 +1368,6 @@ impl JakApp {
             let world_size = 256.0 * 2.0_f64.powf(self.zoom);
             let (wdx, wdy) = if self.is_nav_mode() {
                 self.nav_follow_user = false;
-                self.nav_dirty = true;
                 let rot = self.current_nav_rotation_deg().to_radians();
                 let (sr, cr) = rot.sin_cos();
                 (dx as f64 * cr + dy as f64 * sr, -dx as f64 * sr + dy as f64 * cr)
@@ -1236,7 +1411,6 @@ impl JakApp {
         }
         let step = (delta_y as f64 * 0.35).clamp(-0.85, 0.85);
         self.target_zoom = (self.target_zoom + step).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.nav_dirty = true;
         self.last_camera_move = Instant::now();
         true
     }
@@ -1275,12 +1449,10 @@ impl JakApp {
             }
             Action::ZoomIn => {
                 self.target_zoom = (self.target_zoom + 0.9).clamp(MIN_ZOOM, MAX_ZOOM);
-                self.nav_dirty = true;
                 self.last_camera_move = Instant::now();
             }
             Action::ZoomOut => {
                 self.target_zoom = (self.target_zoom - 0.9).clamp(MIN_ZOOM, MAX_ZOOM);
-                self.nav_dirty = true;
                 self.last_camera_move = Instant::now();
             }
             Action::FitRoute => {
@@ -1586,24 +1758,22 @@ impl JakApp {
         let anchor_x = 0.5f64;
         let anchor_y = 0.68f64;
 
-        // 1. Clear framebuffer & render/upload rotated close-up street nav texture
+        // 1. Clear framebuffer & render/upload rotated close-up street nav texture.
+        // During active pinch/pan/zoom-animation, GPU-scale the cached texture at 120 FPS and
+        // throttle fast vector updates (~22 Hz), then snap one crisp full-res frame on settle!
         gpu::clear(gl, (screen.0 as i32, screen.1 as i32));
 
-        let res_scale = (1.55 / dp as f64).clamp(0.58, 1.0);
+        let gesture_active = self.dragging_map
+            || (self.target_zoom - self.zoom).abs() > 0.015
+            || self.last_camera_move.elapsed() < Duration::from_millis(85);
+        let base_res = (1.50 / dp as f64).clamp(0.55, 1.0);
+        let res_scale = if gesture_active {
+            (base_res * 0.62).clamp(0.36, 0.72)
+        } else {
+            base_res
+        };
         let nw = ((map_rect.w as f64 * res_scale).round() as u32).max(1);
         let nh = ((map_rect.h as f64 * res_scale).round() as u32).max(1);
-        let need_alloc = match &self.nav_tile {
-            Some((tw, th, _)) => *tw != nw || *th != nh,
-            None => true,
-        };
-        if need_alloc {
-            if let Some((_, _, old)) = self.nav_tile.take() {
-                gpu::delete_tile(gl, old);
-            }
-            let ft = gpu::frame_tile(gl, nw, nh);
-            self.nav_tile = Some((nw, nh, ft));
-            self.nav_dirty = true;
-        }
 
         let step_idx = self.saved_trip.as_ref().map(|g| g.state.current_step).unwrap_or(0);
         let sig = (
@@ -1615,41 +1785,138 @@ impl JakApp {
             (map_rot_deg * 2.0).round() as i32,
             (hdg * 2.0).round() as i32,
             dark,
+            gesture_active,
             step_idx,
         );
-        if self.nav_dirty || self.nav_last_sig != Some(sig) {
-            let opt_ref = self
-                .saved_trip
-                .as_ref()
-                .and_then(|g| g.state.route.options.get(g.state.selected_opt));
-            let walk_poly = self.saved_trip.as_ref().and_then(|g| g.walk_polyline());
-            let params = NavFrameParams {
-                width: nw,
-                height: nh,
-                res_scale,
-                ui_scale: dp,
-                center_lon: self.center_lon,
-                center_lat: self.center_lat,
-                zoom: self.zoom,
-                anchor_x_frac: anchor_x,
-                anchor_y_frac: anchor_y,
-                map_rotation_deg: map_rot_deg,
-                user_coord,
-                user_heading_deg: hdg,
-                theme: self.theme,
-                route_opt: opt_ref,
-                walk_poly,
-            };
-            let rgba = self.map_engine.rasterize_nav_frame(&params);
-            if let Some((_, _, tile)) = &self.nav_tile {
-                gpu::write_frame(gl, tile, nw, nh, &rgba);
+
+        let can_gpu_reuse = gesture_active
+            && !self.nav_dirty
+            && self.nav_tile.is_some()
+            && self.nav_last_raster.elapsed() < Duration::from_millis(45)
+            && self.nav_anchor.is_some_and(|(_, _, az, arot)| {
+                (map_rot_deg - arot).abs() < 0.8 && (self.zoom - az).abs() < 0.55
+            });
+
+        let need_raster = self.nav_tile.is_none()
+            || self.nav_dirty
+            || (!can_gpu_reuse && (self.nav_last_sig != Some(sig) || (!gesture_active && self.nav_fast_rendered)));
+
+        if need_raster {
+            if self.nav_tile.is_none() {
+                // First nav frame: render synchronously once (~3 ms) so entering Nav Mode never flashes blank
+                let ft = gpu::frame_tile(gl, nw, nh);
+                self.nav_tile = Some((nw, nh, ft));
+                let opt_ref = self
+                    .saved_trip
+                    .as_ref()
+                    .and_then(|g| g.state.route.options.get(g.state.selected_opt));
+                let walk_poly = self.saved_trip.as_ref().and_then(|g| g.walk_polyline());
+                let params = NavFrameParams {
+                    width: nw,
+                    height: nh,
+                    res_scale,
+                    ui_scale: dp,
+                    fast_mode: false,
+                    center_lon: self.center_lon,
+                    center_lat: self.center_lat,
+                    zoom: self.zoom,
+                    anchor_x_frac: anchor_x,
+                    anchor_y_frac: anchor_y,
+                    map_rotation_deg: map_rot_deg,
+                    user_coord,
+                    user_heading_deg: hdg,
+                    theme: self.theme,
+                    route_opt: opt_ref,
+                    walk_poly,
+                };
+                let rgba = self.map_engine.rasterize_nav_frame(&params);
+                if let Some((_, _, tile)) = &self.nav_tile {
+                    gpu::write_frame(gl, tile, nw, nh, &rgba);
+                }
+                self.nav_anchor = Some((self.center_lon, self.center_lat, self.zoom, map_rot_deg));
+                self.nav_last_raster = Instant::now();
+                self.nav_fast_rendered = false;
+            } else {
+                // Dispatch to 1-slot latest-wins background worker — ZERO UI-thread stalls during pinch/zoom/pan!
+                let opt_clone = self
+                    .saved_trip
+                    .as_ref()
+                    .and_then(|g| g.state.route.options.get(g.state.selected_opt))
+                    .cloned();
+                let walk_clone = self
+                    .saved_trip
+                    .as_ref()
+                    .and_then(|g| g.walk_polyline())
+                    .map(|s| s.to_vec());
+                self.nav_dispatched_gen += 1;
+                let job = NavJob {
+                    seq: self.nav_dispatched_gen,
+                    width: nw,
+                    height: nh,
+                    res_scale,
+                    ui_scale: dp,
+                    fast_mode: gesture_active,
+                    center_lon: self.center_lon,
+                    center_lat: self.center_lat,
+                    zoom: self.zoom,
+                    anchor_x_frac: anchor_x,
+                    anchor_y_frac: anchor_y,
+                    map_rotation_deg: map_rot_deg,
+                    user_coord,
+                    user_heading_deg: hdg,
+                    theme: self.theme,
+                    route_opt: opt_clone,
+                    walk_poly: walk_clone,
+                };
+                let (lock, cv) = &*self.nav_queue;
+                if let Ok(mut q) = lock.lock() {
+                    q.pending = Some(job);
+                    cv.notify_one();
+                }
             }
             self.nav_last_sig = Some(sig);
             self.nav_dirty = false;
         }
 
         if let Some((_, _, tile)) = &self.nav_tile {
-            self.page_draw.draw(gl, screen, &[(tile, map_rect)], 1.0);
+            let mut scaled = false;
+            let dst = if let Some((alon, alat, az, arot)) = self.nav_anchor {
+                if (map_rot_deg - arot).abs() < 0.8 && ((self.zoom - az).abs() > 0.002 || (self.center_lon - alon).abs() > 1e-6 || (self.center_lat - alat).abs() > 1e-6) {
+                    scaled = true;
+                    let scale_f = 2.0_f64.powf(self.zoom - az);
+                    let dst_w = map_rect.w as f64 * scale_f;
+                    let dst_h = map_rect.h as f64 * scale_f;
+                    let (px, py) = nav_project_point(
+                        alon,
+                        alat,
+                        self.center_lon,
+                        self.center_lat,
+                        self.zoom,
+                        map_rect.w as f64,
+                        map_rect.h as f64,
+                        anchor_x,
+                        anchor_y,
+                        map_rot_deg,
+                    );
+                    Rect::new(
+                        (map_rect.x as f64 + px as f64 - dst_w * anchor_x) as f32,
+                        (map_rect.y as f64 + py as f64 - dst_h * anchor_y) as f32,
+                        dst_w as f32,
+                        dst_h as f32,
+                    )
+                } else {
+                    map_rect
+                }
+            } else {
+                map_rect
+            };
+            if scaled {
+                let mut bg_b = Batch::new();
+                let nav_bg = if dark { Rgba::hex(0x0A0E16) } else { Rgba::hex(0xF2F4F8) };
+                bg_b.rect(map_rect, nav_bg, 0.0);
+                renderer.draw_layer(gl, &bg_b, (screen.0 as i32, screen.1 as i32), false);
+            }
+            self.page_draw.draw(gl, screen, &[(tile, dst)], 1.0);
         }
 
         // 2. Project active target stop pin & route pins onto the rotated navigation map
@@ -2785,6 +3052,11 @@ impl Drop for JakApp {
         if let Ok(mut q) = lock.lock() {
             q.shutdown = true;
             cv.notify_all();
+        }
+        let (nlock, ncv) = &*self.nav_queue;
+        if let Ok(mut q) = nlock.lock() {
+            q.shutdown = true;
+            ncv.notify_all();
         }
     }
 }

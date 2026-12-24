@@ -26,6 +26,7 @@ struct CliArgs {
     query: Option<String>,
     gps: Option<(f64, f64)>,
     heading: Option<f32>,
+    zoom_override: Option<f64>,
     north_up: bool,
     storage_dir: Option<PathBuf>,
     guide: bool,
@@ -58,6 +59,7 @@ fn parse_args() -> CliArgs {
         query: None,
         gps: None,
         heading: None,
+        zoom_override: None,
         north_up: false,
         storage_dir: None,
         guide: false,
@@ -89,6 +91,7 @@ fn parse_args() -> CliArgs {
             },
             "--storage-dir" => if let Some(v) = args.next() { out.storage_dir = Some(PathBuf::from(v)); },
             "--heading" => if let Some(v) = args.next() { if let Ok(d) = v.parse::<f32>() { out.heading = Some(d); } },
+            "--zoom" => if let Some(v) = args.next() { if let Ok(z) = v.parse::<f64>() { out.zoom_override = Some(z); } },
             "--north-up" => out.north_up = true,
             "--guide" | "--walk" => out.guide = true,
             _ => {}
@@ -151,6 +154,9 @@ fn run_headless_shot(args: &CliArgs, shot_path: &PathBuf) -> Result<(), String> 
         for (txt, is_id) in app.take_speech() {
             println!("[jak-voice {}] {}", if is_id { "id-ID" } else { "en-US" }, txt);
         }
+    }
+    if let Some(z) = args.zoom_override {
+        app.set_zoom(z);
     }
 
     // Draw frames until async tiles & glyph atlas settle completely, then read back GPU framebuffer
