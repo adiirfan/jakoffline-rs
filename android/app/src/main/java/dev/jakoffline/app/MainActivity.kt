@@ -65,6 +65,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     private external fun nativeTakeSpeech(): String
     private external fun nativeSetKeyboardInset(insetPx: Float)
     private external fun nativeIsDarkTheme(): Boolean
+    private external fun nativeIsNavMode(): Boolean
     private external fun nativeRunQuery(query: String)
 
     private lateinit var rootLayout: FrameLayout
@@ -80,6 +81,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     private var aiPollScheduled = false
     private var pendingIntentQuery: String? = null
     private var lastDarkTheme = true
+    private var lastNavMode = false
     private var lastKbInset = 0
     private var baseSafeBottomPx = 0
     private var tts: TextToSpeech? = null
@@ -242,7 +244,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
             SensorManager.getOrientation(rotMatrix, orientAngles)
             var deg = Math.toDegrees(orientAngles[0].toDouble()).toFloat()
             if (deg < 0f) deg += 360f
-            if (kotlin.math.abs(deg - lastHeadingSent) >= 3f) {
+            val delta = kotlin.math.abs(((deg - lastHeadingSent + 540f) % 360f) - 180f)
+            if (delta >= 2f || lastHeadingSent < -100f) {
                 lastHeadingSent = deg
                 if (nativeSetHeading(deg)) {
                     requestDraw()
@@ -373,6 +376,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
         if (dark != lastDarkTheme) {
             lastDarkTheme = dark
             applyComposerTheme(dark)
+        }
+        val nav = nativeIsNavMode()
+        if (nav != lastNavMode) {
+            lastNavMode = nav
+            composerBar.visibility = if (nav) View.GONE else View.VISIBLE
+            if (nav) {
+                dismissKeyboard()
+            }
         }
     }
 

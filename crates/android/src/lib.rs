@@ -440,6 +440,16 @@ pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeIsDarkTheme(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeIsNavMode(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jboolean {
+    let st = state().lock().unwrap();
+    let nav = st.app.as_ref().map(|a| a.is_nav_mode()).unwrap_or(false);
+    if nav { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeRunQuery(
     mut env: JNIEnv,
     _cls: JClass,

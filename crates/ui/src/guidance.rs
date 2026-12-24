@@ -56,6 +56,8 @@ pub struct GuidanceBanner {
     pub headline: String,
     pub instruction: String,
     pub sub: String,
+    pub eta_label: String,
+    pub target_name: String,
     pub muted: bool,
     pub step_idx: usize,
     pub step_count: usize,
@@ -379,11 +381,18 @@ impl SavedTripGuidance {
                 b.remaining_min,
                 if b.is_street_routed { "Street Nav" } else { "Direct" }
             );
+            let eta_label = if b.arrived {
+                "Arrived".to_string()
+            } else {
+                format!("~{} min • {} m", b.remaining_min.max(1), b.remaining_m)
+            };
             return GuidanceBanner {
                 arrow: b.arrow,
                 headline,
                 instruction: b.instruction,
                 sub,
+                eta_label,
+                target_name: b.target_name,
                 muted: self.state.muted,
                 step_idx: idx,
                 step_count: total,
@@ -418,6 +427,8 @@ impl SavedTripGuidance {
                     headline: format!("{route} → {alight_stop}"),
                     instruction: format!("Naik dari {board_stop} (arah {headsign})"),
                     sub: format!("Step {}/{total} • {num_stops} stops (~{est_ride_min} min){dist_str}", idx + 1),
+                    eta_label: format!("~{est_ride_min} min • {num_stops} stops"),
+                    target_name: alight_stop.clone(),
                     muted: self.state.muted,
                     step_idx: idx,
                     step_count: total,
@@ -439,6 +450,8 @@ impl SavedTripGuidance {
                 },
                 instruction: format!("{stop_name} → {to_stop} ({note})"),
                 sub: format!("Step {}/{total} • Saved Trip Guidance", idx + 1),
+                eta_label: if *is_waypoint { "Stopover".to_string() } else { "Transfer".to_string() },
+                target_name: to_stop.clone(),
                 muted: self.state.muted,
                 step_idx: idx,
                 step_count: total,
@@ -449,6 +462,8 @@ impl SavedTripGuidance {
                 headline: format!("Trip • {}", self.state.route.destination),
                 instruction: "Saved trip active".to_string(),
                 sub: format!("Step {}/{total}", idx + 1),
+                eta_label: "Trip Active".to_string(),
+                target_name: self.state.route.destination.clone(),
                 muted: self.state.muted,
                 step_idx: idx,
                 step_count: total,

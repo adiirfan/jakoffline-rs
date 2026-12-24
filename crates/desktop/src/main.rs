@@ -25,6 +25,8 @@ struct CliArgs {
     shot: Option<PathBuf>,
     query: Option<String>,
     gps: Option<(f64, f64)>,
+    heading: Option<f32>,
+    north_up: bool,
     storage_dir: Option<PathBuf>,
     guide: bool,
 }
@@ -55,6 +57,8 @@ fn parse_args() -> CliArgs {
         shot: None,
         query: None,
         gps: None,
+        heading: None,
+        north_up: false,
         storage_dir: None,
         guide: false,
     };
@@ -84,6 +88,8 @@ fn parse_args() -> CliArgs {
                 }
             },
             "--storage-dir" => if let Some(v) = args.next() { out.storage_dir = Some(PathBuf::from(v)); },
+            "--heading" => if let Some(v) = args.next() { if let Ok(d) = v.parse::<f32>() { out.heading = Some(d); } },
+            "--north-up" => out.north_up = true,
             "--guide" | "--walk" => out.guide = true,
             _ => {}
         }
@@ -130,6 +136,12 @@ fn run_headless_shot(args: &CliArgs, shot_path: &PathBuf) -> Result<(), String> 
     }
     if let Some((lat, lon)) = args.gps {
         app.set_gps(lat, lon);
+    }
+    if let Some(deg) = args.heading {
+        app.set_heading(deg);
+    }
+    if args.north_up {
+        app.set_nav_heading_up(false);
     }
     if let Some(q) = &args.query {
         app.run_query_sync(q);
@@ -216,6 +228,12 @@ impl ApplicationHandler for DesktopRunner {
         app.set_storage_dir(self.args.storage_dir.clone().unwrap_or_else(default_desktop_storage_dir));
         if let Some((lat, lon)) = self.args.gps {
             app.set_gps(lat, lon);
+        }
+        if let Some(deg) = self.args.heading {
+            app.set_heading(deg);
+        }
+        if self.args.north_up {
+            app.set_nav_heading_up(false);
         }
         if let Some(q) = &self.args.query {
             app.run_query(q);

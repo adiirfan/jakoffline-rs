@@ -374,6 +374,7 @@ mod ios_app {
         gfx: Option<Gfx>,
         frames_needed: u32,
         last_theme_dark: bool,
+        last_nav_mode: bool,
         kb_height_pt: f64,
         last_layout_sig: (i32, i32, i32, i32),
     }
@@ -645,7 +646,9 @@ mod ios_app {
         let mut initial_theme = MapTheme::AmoledBlack;
         let mut initial_query: Option<String> = None;
         let mut initial_gps: Option<(f64, f64)> = None;
+        let mut initial_heading: Option<f32> = None;
         let mut initial_walk = false;
+        let mut initial_north_up = false;
         for arg in std::env::args().skip(1) {
             if arg == "--theme=white" || arg == "--white" {
                 initial_theme = MapTheme::PureWhite;
@@ -657,8 +660,14 @@ mod ios_app {
                         initial_gps = Some((lat, lon));
                     }
                 }
-            } else if arg == "--walk" {
+            } else if let Some(h) = arg.strip_prefix("--heading=") {
+                if let Ok(deg) = h.trim().parse::<f32>() {
+                    initial_heading = Some(deg);
+                }
+            } else if arg == "--walk" || arg == "--guide" {
                 initial_walk = true;
+            } else if arg == "--north-up" {
+                initial_north_up = true;
             }
         }
 
@@ -670,8 +679,18 @@ mod ios_app {
         if let Some((lat, lon)) = initial_gps {
             app.set_gps(lat, lon);
         }
+        if let Some(deg) = initial_heading {
+            app.set_heading(deg);
+        }
+        if initial_north_up {
+            app.set_nav_heading_up(false);
+        }
         if let Some(q) = initial_query {
-            app.run_query(&q);
+            if initial_walk {
+                app.run_query_sync(&q);
+            } else {
+                app.run_query(&q);
+            }
         }
         if initial_walk {
             app.save_and_guide_current_route();
@@ -762,6 +781,7 @@ mod ios_app {
             gfx: None,
             frames_needed: 12,
             last_theme_dark: true,
+            last_nav_mode: false,
             kb_height_pt: 0.0,
             last_layout_sig: (0, 0, 0, 0),
         }));
@@ -837,6 +857,7 @@ mod ios_app {
         }
 
         let mut is_dark = live.last_theme_dark;
+        let mut nav_mode = live.last_nav_mode;
         let kb_inset_px = (live.kb_height_pt * scale) as f32;
         let LiveUi { gfx: gfx_slot, frames_needed, speech_synth, .. } = &mut *live;
         if let Some(gfx) = gfx_slot.as_mut() {
@@ -899,6 +920,7 @@ mod ios_app {
             }
 
             is_dark = gfx.app.theme() == MapTheme::AmoledBlack;
+            nav_mode = gfx.app.is_nav_mode();
 
             if gfx.app.poll_async(&gfx.gl) || gfx.app.needs_redraw() {
                 *frames_needed = (*frames_needed).max(2);
@@ -925,6 +947,14 @@ mod ios_app {
                 } else {
                     *frames_needed = (*frames_needed).saturating_sub(1);
                 }
+            }
+        }
+
+        if nav_mode != live.last_nav_mode {
+            live.last_nav_mode = nav_mode;
+            live.composer.bar.setHidden(nav_mode);
+            if nav_mode {
+                let _: Bool = unsafe { msg_send![&*live.composer.field, resignFirstResponder] };
             }
         }
 

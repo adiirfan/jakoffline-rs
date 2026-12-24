@@ -22,8 +22,8 @@ use holo_glass_platform::gpu::{self, Gl, PageDraw, PageTile};
 use holo_glass_platform::render::Renderer;
 use jak_llm::{AssistantTurn, LocalAssistant, RouteFilters};
 use jak_map::{
-    lat_to_world_y, lon_to_world_x, parse_hex_color, rasterize_route_overlay, MapEngine, MapTheme,
-    PlaceLabel, RasterTile, TileKey,
+    lat_to_world_y, lon_to_world_x, nav_project_point, parse_hex_color, rasterize_route_overlay,
+    MapEngine, MapTheme, NavFrameParams, PlaceLabel, RasterTile, TileKey,
 };
 use jak_router::{RouteResponse, TransitRouter};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 const MAX_CACHED_TILES: usize = 96;
 const MIN_ZOOM: f64 = 9.4;
-const MAX_ZOOM: f64 = 18.5;
+const MAX_ZOOM: f64 = 20.2;
 
 fn tile_px_for_zoom(z: u8) -> u32 {
     if z >= 14 { 768 } else if z == 13 { 512 } else { 384 }
@@ -49,6 +49,10 @@ pub enum Action {
     FitRoute,
     CenterGps,
     SaveAndGuide,
+    EnterNavMode,
+    ExitNavMode,
+    ToggleNavHeadingUp,
+    NavRecenter,
     GuidePrevStep,
     GuideNextStep,
     ToggleGuideMute,
@@ -240,6 +244,16 @@ pub struct JakApp {
     storage_dir: Option<PathBuf>,
     saved_trip: Option<SavedTripGuidance>,
     speech_queue: VecDeque<(String, bool)>,
+
+    // Google Maps–style Full-Screen Navigation Mode state
+    nav_mode: bool,
+    nav_heading_up: bool,
+    nav_follow_user: bool,
+    nav_smooth_heading: Option<f32>,
+    nav_tile: Option<(u32, u32, PageTile)>,
+    nav_last_sig: Option<(u32, u32, i64, i64, i32, i32, i32, bool, usize)>,
+    nav_dirty: bool,
+    last_dp: f32,
 
     // Safe area & keyboard insets in physical pixels
     pub safe_top: f32,
@@ -435,6 +449,14 @@ impl JakApp {
             storage_dir: None,
             saved_trip: None,
             speech_queue: VecDeque::new(),
+            nav_mode: false,
+            nav_heading_up: true,
+            nav_follow_user: true,
+            nav_smooth_heading: None,
+            nav_tile: None,
+            nav_last_sig: None,
+            nav_dirty: true,
+            last_dp: 1.0,
             safe_top: 0.0,
             safe_bottom: 0.0,
             keyboard_inset: 0.0,
@@ -631,6 +653,14 @@ impl JakApp {
 
     pub fn needs_fast_redraw(&self) -> bool {
         let zoom_animating = (self.target_zoom - self.zoom).abs() > 0.002;
+        if self.is_nav_mode() {
+            let hdg_animating = self.nav_smooth_heading.is_some_and(|cur| {
+                let raw = self.effective_nav_raw_heading();
+                let diff = (raw - cur + 540.0).rem_euclid(360.0) - 180.0;
+                diff.abs() > 0.6
+            });
+            return zoom_animating || hdg_animating || self.nav_dirty;
+        }
         let tiles_busy = !self.tiles_in_flight.is_empty();
         let overlay_pending = self.overlay_force_rebuild || self.overlay_needs_settled_refresh();
         zoom_animating || tiles_busy || overlay_pending
@@ -801,6 +831,9 @@ impl JakApp {
     pub fn set_heading(&mut self, deg: f32) {
         if deg.is_finite() {
             self.heading_deg = Some(deg.rem_euclid(360.0));
+            if self.is_nav_mode() {
+                self.nav_dirty = true;
+            }
         }
     }
 
@@ -812,7 +845,110 @@ impl JakApp {
         self.saved_trip.is_some()
     }
 
-    /// Save the currently displayed route & option as persistent active Trip Guidance (with offline voice!).
+    pub fn is_nav_mode(&self) -> bool {
+        self.nav_mode && self.saved_trip.is_some()
+    }
+
+    pub fn set_nav_heading_up(&mut self, heading_up: bool) {
+        self.nav_heading_up = heading_up;
+        self.nav_dirty = true;
+    }
+
+    fn effective_nav_user_coord(&self) -> [f64; 2] {
+        if let Some([lon, lat]) = self.gps_coord {
+            if lat > -6.8 && lat < -5.8 && lon > 106.3 && lon < 107.4 {
+                return [lon, lat];
+            }
+        }
+        if let Some(g) = &self.saved_trip {
+            if let Some(poly) = g.walk_polyline() {
+                if let Some(&first) = poly.first() {
+                    return first;
+                }
+            }
+            return g.state.route.origin_coord;
+        }
+        [self.center_lon, self.center_lat]
+    }
+
+    fn compass_bearing_deg(from: [f64; 2], to: [f64; 2]) -> f32 {
+        let lat1 = from[1].to_radians();
+        let lat2 = to[1].to_radians();
+        let dlon = (to[0] - from[0]).to_radians();
+        let y = dlon.sin() * lat2.cos();
+        let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+        let deg = y.atan2(x).to_degrees();
+        (deg.rem_euclid(360.0)) as f32
+    }
+
+    fn effective_nav_raw_heading(&self) -> f32 {
+        if let Some(h) = self.heading_deg {
+            return h;
+        }
+        let u = self.effective_nav_user_coord();
+        if let Some(g) = &self.saved_trip {
+            if let Some(poly) = g.walk_polyline() {
+                if poly.len() >= 2 {
+                    // Pick first vertex at least ~12 m ahead of the start for clean street alignment
+                    let start = poly[0];
+                    for &pt in &poly[1..] {
+                        let dlat = (pt[1] - start[1]) * 111_000.0;
+                        let dlon = (pt[0] - start[0]) * 110_300.0;
+                        if dlat.hypot(dlon) >= 12.0 {
+                            return Self::compass_bearing_deg(start, pt);
+                        }
+                    }
+                    return Self::compass_bearing_deg(poly[0], poly[1]);
+                }
+            }
+            if let Some((_, target)) = g.target_pin() {
+                return Self::compass_bearing_deg(u, target);
+            }
+        }
+        0.0
+    }
+
+    fn current_nav_rotation_deg(&self) -> f64 {
+        if !self.nav_heading_up {
+            return 0.0;
+        }
+        let hdg = self.nav_smooth_heading.unwrap_or_else(|| self.effective_nav_raw_heading());
+        -(hdg as f64)
+    }
+
+    fn nav_default_zoom(&self, is_walk: bool) -> f64 {
+        let base = if is_walk { 17.85 } else { 16.3 };
+        let dpi_boost = (self.last_dp.max(1.0) as f64).log2();
+        (base + dpi_boost).clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    pub fn enter_nav_mode(&mut self) {
+        if self.saved_trip.is_none() {
+            return;
+        }
+        self.nav_mode = true;
+        self.nav_follow_user = true;
+        let is_walk = self.saved_trip.as_ref().is_some_and(|g| g.walk_polyline().is_some());
+        let u = self.effective_nav_user_coord();
+        self.center_lon = u[0];
+        self.center_lat = u[1];
+        let z = self.nav_default_zoom(is_walk);
+        self.zoom = z;
+        self.target_zoom = z;
+        self.nav_smooth_heading = Some(self.effective_nav_raw_heading());
+        self.nav_dirty = true;
+    }
+
+    pub fn exit_nav_mode(&mut self) {
+        if self.nav_mode {
+            self.nav_mode = false;
+            self.fit_guidance_focus();
+            self.overlay_force_rebuild = true;
+        }
+    }
+
+    /// Save the currently displayed route & option as persistent active Trip Guidance (with offline voice!)
+    /// and immediately enter Full-Screen Google Maps–style Navigation Mode.
     pub fn save_and_guide_current_route(&mut self) {
         let Some(route) = self.current_route.clone() else { return };
         if route.status != "ok" || route.options.is_empty() {
@@ -832,7 +968,7 @@ impl JakApp {
             }
             self.saved_trip = Some(guide);
             self.persist_saved_trip();
-            self.fit_guidance_focus();
+            self.enter_nav_mode();
             self.overlay_force_rebuild = true;
         }
     }
@@ -840,9 +976,12 @@ impl JakApp {
     /// Delete the saved trip from disk and stop voice guidance cleanly when done.
     pub fn delete_saved_trip(&mut self) {
         self.saved_trip = None;
+        self.nav_mode = false;
+        self.nav_dirty = true;
         if let Some(dir) = &self.storage_dir {
             delete_trip_state(dir);
         }
+        self.fit_current_route();
         self.overlay_force_rebuild = true;
     }
 
@@ -858,7 +997,11 @@ impl JakApp {
             self.speech_queue.push_back((s, is_id));
         }
         self.persist_saved_trip();
-        self.fit_guidance_focus();
+        if self.is_nav_mode() {
+            self.enter_nav_mode();
+        } else {
+            self.fit_guidance_focus();
+        }
         self.overlay_force_rebuild = true;
     }
 
@@ -939,6 +1082,7 @@ impl JakApp {
             if g.walk_polyline().map(|p| p.len()).unwrap_or(0) != prev_len {
                 self.overlay_force_rebuild = true;
             }
+            self.nav_dirty = true;
         }
     }
 
@@ -965,7 +1109,7 @@ impl JakApp {
         if (new_zoom - old_zoom).abs() < 1e-5 {
             return false;
         }
-        if self.map_rect.w > 1.0 && self.map_rect.h > 1.0 {
+        if !self.is_nav_mode() && self.map_rect.w > 1.0 && self.map_rect.h > 1.0 {
             let map_cx = self.map_rect.x as f64 + self.map_rect.w as f64 * 0.5;
             let map_cy = self.map_rect.y as f64 + self.map_rect.h as f64 * 0.5;
             let dx = fx as f64 - map_cx;
@@ -982,6 +1126,7 @@ impl JakApp {
         }
         self.zoom = new_zoom;
         self.target_zoom = new_zoom;
+        self.nav_dirty = true;
         self.last_camera_move = Instant::now();
         true
     }
@@ -1000,6 +1145,7 @@ impl JakApp {
         if self.theme != theme {
             self.theme = theme;
             self.overlay_force_rebuild = true;
+            self.nav_dirty = true;
         }
     }
 
@@ -1044,8 +1190,17 @@ impl JakApp {
         }
         if self.dragging_map {
             let world_size = 256.0 * 2.0_f64.powf(self.zoom);
-            let wx = lon_to_world_x(self.center_lon, self.zoom) - dx as f64;
-            let wy = lat_to_world_y(self.center_lat, self.zoom) - dy as f64;
+            let (wdx, wdy) = if self.is_nav_mode() {
+                self.nav_follow_user = false;
+                self.nav_dirty = true;
+                let rot = self.current_nav_rotation_deg().to_radians();
+                let (sr, cr) = rot.sin_cos();
+                (dx as f64 * cr + dy as f64 * sr, -dx as f64 * sr + dy as f64 * cr)
+            } else {
+                (dx as f64, dy as f64)
+            };
+            let wx = lon_to_world_x(self.center_lon, self.zoom) - wdx;
+            let wy = lat_to_world_y(self.center_lat, self.zoom) - wdy;
             self.center_lon = ((wx / world_size) * 360.0 - 180.0).clamp(106.48, 107.16);
             let n = std::f64::consts::PI * (1.0 - 2.0 * (wy / world_size));
             self.center_lat = n.sinh().atan().to_degrees().clamp(-6.54, -5.94);
@@ -1081,6 +1236,7 @@ impl JakApp {
         }
         let step = (delta_y as f64 * 0.35).clamp(-0.85, 0.85);
         self.target_zoom = (self.target_zoom + step).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.nav_dirty = true;
         self.last_camera_move = Instant::now();
         true
     }
@@ -1119,10 +1275,12 @@ impl JakApp {
             }
             Action::ZoomIn => {
                 self.target_zoom = (self.target_zoom + 0.9).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.nav_dirty = true;
                 self.last_camera_move = Instant::now();
             }
             Action::ZoomOut => {
                 self.target_zoom = (self.target_zoom - 0.9).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.nav_dirty = true;
                 self.last_camera_move = Instant::now();
             }
             Action::FitRoute => {
@@ -1130,6 +1288,26 @@ impl JakApp {
             }
             Action::SaveAndGuide => {
                 self.save_and_guide_current_route();
+            }
+            Action::EnterNavMode => {
+                self.enter_nav_mode();
+            }
+            Action::ExitNavMode => {
+                self.exit_nav_mode();
+            }
+            Action::ToggleNavHeadingUp => {
+                self.nav_heading_up = !self.nav_heading_up;
+                self.nav_dirty = true;
+            }
+            Action::NavRecenter => {
+                self.nav_follow_user = true;
+                let u = self.effective_nav_user_coord();
+                self.center_lon = u[0];
+                self.center_lat = u[1];
+                let is_walk = self.saved_trip.as_ref().is_some_and(|g| g.walk_polyline().is_some());
+                self.target_zoom = self.nav_default_zoom(is_walk);
+                self.nav_dirty = true;
+                self.last_camera_move = Instant::now();
             }
             Action::GuidePrevStep => {
                 self.advance_guidance_step(-1);
@@ -1239,6 +1417,426 @@ impl JakApp {
         cv.notify_one();
     }
 
+    fn cardinal_8(deg: f32) -> &'static str {
+        const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+        let idx = (((deg.rem_euclid(360.0) + 22.5) / 45.0).floor() as usize) % 8;
+        DIRS[idx]
+    }
+
+    /// Google Maps–style Full-Screen Navigation Mode:
+    /// - Close-up street-level vector view (`z=17.9`) with Heading-Up rotation & building footprints
+    /// - Glowing Google-blue walking ribbon with directional white chevrons
+    /// - Crisp user location puck + translucent facing vision cone anchored in lower third
+    /// - Prominent emerald/blue Top Turn Header Card + right-side compass/voice/zoom controls
+    /// - Compact Bottom Trip Bar (`ETA • dist`, `<`, `Next`, `Chat`, `Done`)
+    fn draw_nav_mode(
+        &mut self,
+        gl: &Gl,
+        renderer: &mut Renderer,
+        screen: (u32, u32),
+        dp: f32,
+        dark: bool,
+        pal: &Palette,
+    ) {
+        let (sw, sh) = (screen.0 as f32, screen.1 as f32);
+        let bottom_h = 74.0 * dp + self.safe_bottom;
+        let map_rect = Rect::new(0.0, 0.0, sw, (sh - bottom_h).max(160.0 * dp));
+        self.map_rect = map_rect;
+        self.chat_rect = Rect::default();
+
+        // Smooth heading interpolation toward live compass (or walking path bearing fallback)
+        let raw_hdg = self.effective_nav_raw_heading();
+        let hdg = match self.nav_smooth_heading {
+            Some(cur) => {
+                let diff = (raw_hdg - cur + 540.0).rem_euclid(360.0) - 180.0;
+                if diff.abs() < 0.35 {
+                    raw_hdg
+                } else {
+                    (cur + diff * 0.28).rem_euclid(360.0)
+                }
+            }
+            None => raw_hdg,
+        };
+        self.nav_smooth_heading = Some(hdg);
+
+        let user_coord = self.effective_nav_user_coord();
+        if self.nav_follow_user {
+            self.center_lon = user_coord[0];
+            self.center_lat = user_coord[1];
+        }
+
+        let map_rot_deg = if self.nav_heading_up { -(hdg as f64) } else { 0.0 };
+        let anchor_x = 0.5f64;
+        let anchor_y = 0.68f64;
+
+        // 1. Clear framebuffer & render/upload rotated close-up street nav texture
+        gpu::clear(gl, (screen.0 as i32, screen.1 as i32));
+
+        let res_scale = (1.55 / dp as f64).clamp(0.58, 1.0);
+        let nw = ((map_rect.w as f64 * res_scale).round() as u32).max(1);
+        let nh = ((map_rect.h as f64 * res_scale).round() as u32).max(1);
+        let need_alloc = match &self.nav_tile {
+            Some((tw, th, _)) => *tw != nw || *th != nh,
+            None => true,
+        };
+        if need_alloc {
+            if let Some((_, _, old)) = self.nav_tile.take() {
+                gpu::delete_tile(gl, old);
+            }
+            let ft = gpu::frame_tile(gl, nw, nh);
+            self.nav_tile = Some((nw, nh, ft));
+            self.nav_dirty = true;
+        }
+
+        let step_idx = self.saved_trip.as_ref().map(|g| g.state.current_step).unwrap_or(0);
+        let sig = (
+            nw,
+            nh,
+            (self.center_lon * 1_000_000.0).round() as i64,
+            (self.center_lat * 1_000_000.0).round() as i64,
+            (self.zoom * 100.0).round() as i32,
+            (map_rot_deg * 2.0).round() as i32,
+            (hdg * 2.0).round() as i32,
+            dark,
+            step_idx,
+        );
+        if self.nav_dirty || self.nav_last_sig != Some(sig) {
+            let opt_ref = self
+                .saved_trip
+                .as_ref()
+                .and_then(|g| g.state.route.options.get(g.state.selected_opt));
+            let walk_poly = self.saved_trip.as_ref().and_then(|g| g.walk_polyline());
+            let params = NavFrameParams {
+                width: nw,
+                height: nh,
+                res_scale,
+                ui_scale: dp,
+                center_lon: self.center_lon,
+                center_lat: self.center_lat,
+                zoom: self.zoom,
+                anchor_x_frac: anchor_x,
+                anchor_y_frac: anchor_y,
+                map_rotation_deg: map_rot_deg,
+                user_coord,
+                user_heading_deg: hdg,
+                theme: self.theme,
+                route_opt: opt_ref,
+                walk_poly,
+            };
+            let rgba = self.map_engine.rasterize_nav_frame(&params);
+            if let Some((_, _, tile)) = &self.nav_tile {
+                gpu::write_frame(gl, tile, nw, nh, &rgba);
+            }
+            self.nav_last_sig = Some(sig);
+            self.nav_dirty = false;
+        }
+
+        if let Some((_, _, tile)) = &self.nav_tile {
+            self.page_draw.draw(gl, screen, &[(tile, map_rect)], 1.0);
+        }
+
+        // 2. Project active target stop pin & route pins onto the rotated navigation map
+        let mut pin_batch = Batch::new();
+        let proj = |lon: f64, lat: f64| -> (f32, f32) {
+            let (sx, sy) = nav_project_point(
+                lon,
+                lat,
+                self.center_lon,
+                self.center_lat,
+                self.zoom,
+                map_rect.w as f64,
+                map_rect.h as f64,
+                anchor_x,
+                anchor_y,
+                map_rot_deg,
+            );
+            (map_rect.x + sx, map_rect.y + sy)
+        };
+
+        let top_safe_clear = self.safe_top + 116.0 * dp;
+        if let Some((label, [tlon, tlat])) = self.saved_trip.as_ref().and_then(|g| g.target_pin()) {
+            let (px, py) = proj(tlon, tlat);
+            if px >= 16.0 * dp && px <= sw - 16.0 * dp && py >= top_safe_clear && py <= map_rect.h - 24.0 * dp {
+                let em = 11.8 * dp;
+                let tw = renderer.measure(label, em, 190.0 * dp, Weight::Bold);
+                let pw = tw + 16.0 * dp;
+                let ph = 24.0 * dp;
+                let r = Rect::new((px - pw * 0.5).clamp(10.0 * dp, sw - pw - 10.0 * dp), py - ph - 10.0 * dp, pw, ph);
+                pin_batch.circle(px, py, 9.0 * dp, Rgba::hex(0xDC2626).with_alpha(0.28));
+                pin_batch.circle(px, py, 6.2 * dp, Rgba::hex(0xFFFFFF));
+                pin_batch.circle(px, py, 4.0 * dp, Rgba::hex(0xDC2626));
+                pin_batch.rect(r, Rgba::hex(0xDC2626), 8.0 * dp);
+                pin_batch.outline(r, Rgba::hex(0xFFFFFF).with_alpha(0.95), 8.0 * dp, 1.5 * dp);
+                renderer.text(gl, &mut pin_batch, label, r.x + 8.0 * dp, r.y + ph * 0.72, em, 190.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            }
+        }
+        renderer.draw_layer(gl, &pin_batch, (screen.0 as i32, screen.1 as i32), false);
+
+        // 3. Google Maps–Style Top Turn Header Card + Floating Controls + Compact Bottom Trip Bar
+        let Some(banner) = self.saved_trip.as_ref().map(|g| g.banner(self.gps_coord)) else {
+            return;
+        };
+
+        let pad = 12.0 * dp;
+        let card_w = (sw - pad * 2.0).min(520.0 * dp);
+        let card_x = (sw - card_w) * 0.5;
+        let card_y = self.safe_top + 10.0 * dp;
+
+        let icon_sz = 48.0 * dp;
+        let text_x = card_x + 12.0 * dp + icon_sz + 12.0 * dp;
+        let text_w = (card_x + card_w - text_x - 12.0 * dp).max(120.0 * dp);
+        let instr_lines = wrap_lines(renderer, &banner.instruction, 12.2 * dp, text_w, Weight::Regular);
+        let visible_lines = instr_lines.len().min(2);
+        let main_h = (56.0 * dp + (visible_lines.saturating_sub(1)) as f32 * 15.5 * dp).max(68.0 * dp);
+        let sub_h = 26.0 * dp;
+        let card_h = main_h + sub_h;
+
+        let mut ui_batch = Batch::new();
+
+        // Frosted backdrop capture for floating right controls & re-center pill
+        let right_hud = Rect::new(sw - 72.0 * dp, card_y + card_h + 10.0 * dp, 64.0 * dp, 240.0 * dp);
+        let recenter_zone = Rect::new(12.0 * dp, map_rect.h - 48.0 * dp, 165.0 * dp, 40.0 * dp);
+        renderer.capture_backdrop_over(gl, &mut ui_batch, (screen.0 as i32, screen.1 as i32), &[right_hud, recenter_zone]);
+
+        // 3a. Top Google Maps Turn Header Card (Rich Emerald for Walking, Royal Blue for Transit)
+        let (hdr_main_bg, hdr_sub_bg, hdr_border) = if banner.is_walk {
+            (Rgba::hex(0x065F46).with_alpha(0.97), Rgba::hex(0x044E3A).with_alpha(0.98), Rgba::hex(0x10B981).with_alpha(0.55))
+        } else {
+            (Rgba::hex(0x1E3A8A).with_alpha(0.97), Rgba::hex(0x172554).with_alpha(0.98), Rgba::hex(0x60A5FA).with_alpha(0.55))
+        };
+        let hdr_rect = Rect::new(card_x, card_y, card_w, card_h);
+        let hdr_main_r = Rect::new(card_x, card_y, card_w, main_h);
+        let hdr_sub_r = Rect::new(card_x, card_y + main_h, card_w, sub_h);
+        ui_batch.rect_tb(hdr_main_r, hdr_main_bg, 16.0 * dp, 0.0);
+        ui_batch.rect_tb(hdr_sub_r, hdr_sub_bg, 0.0, 16.0 * dp);
+        ui_batch.outline(hdr_rect, hdr_border, 16.0 * dp, 1.2 * dp);
+
+        // Giant turn arrow badge on left
+        let arrow_r = Rect::new(card_x + 12.0 * dp, card_y + (main_h - icon_sz) * 0.5, icon_sz, icon_sz);
+        ui_batch.rect(arrow_r, Rgba::hex(0xFFFFFF).with_alpha(0.16), 12.0 * dp);
+        let atw = renderer.measure(banner.arrow, 23.0 * dp, icon_sz - 6.0 * dp, Weight::Bold);
+        renderer.text(
+            gl,
+            &mut ui_batch,
+            banner.arrow,
+            arrow_r.x + (arrow_r.w - atw) * 0.5,
+            arrow_r.y + 33.0 * dp,
+            23.0 * dp,
+            icon_sz - 6.0 * dp,
+            Rgba::hex(0xFFFFFF),
+            Weight::Bold,
+        );
+
+        // Bold headline + wrapped instruction
+        renderer.text(gl, &mut ui_batch, &banner.headline, text_x, card_y + 26.0 * dp, 16.0 * dp, text_w, Rgba::hex(0xFFFFFF), Weight::Bold);
+        for (li, line) in instr_lines.iter().take(2).enumerate() {
+            renderer.text(
+                gl,
+                &mut ui_batch,
+                line,
+                text_x,
+                card_y + 45.5 * dp + li as f32 * 15.5 * dp,
+                12.2 * dp,
+                text_w,
+                Rgba::hex(0xFFFFFF).with_alpha(0.92),
+                Weight::Regular,
+            );
+        }
+
+        // Sub-strip: step progress on left + compass orientation badge on right
+        let dir_txt = format!(
+            "{} • {:.0}° {}",
+            if self.nav_heading_up { "Heading-Up" } else { "North-Up" },
+            hdg,
+            Self::cardinal_8(hdg)
+        );
+        let dir_w = renderer.measure(&dir_txt, 9.8 * dp, 150.0 * dp, Weight::Bold);
+        let sub_left_w = (card_w - dir_w - 30.0 * dp).max(90.0 * dp);
+        renderer.text(
+            gl,
+            &mut ui_batch,
+            &banner.sub,
+            card_x + 12.0 * dp,
+            hdr_sub_r.y + 17.0 * dp,
+            9.8 * dp,
+            sub_left_w,
+            Rgba::hex(0xFFFFFF).with_alpha(0.86),
+            Weight::Regular,
+        );
+        renderer.text(
+            gl,
+            &mut ui_batch,
+            &dir_txt,
+            card_x + card_w - dir_w - 12.0 * dp,
+            hdr_sub_r.y + 17.0 * dp,
+            9.8 * dp,
+            dir_w + 4.0 * dp,
+            Rgba::hex(0x6EE7B7),
+            Weight::Bold,
+        );
+
+        // 3b. Floating Right-Side Action Controls (Heading-Up/North, Voice/Mute, +, -, Theme)
+        let mut cy_btn = card_y + card_h + 14.0 * dp;
+        let rx_edge = sw - 12.0 * dp;
+
+        // Compass mode toggle pill: Head↑ / North
+        let comp_w = 56.0 * dp;
+        let comp_h = 34.0 * dp;
+        let comp_r = Rect::new(rx_edge - comp_w, cy_btn, comp_w, comp_h);
+        if self.nav_heading_up {
+            ui_batch.rect(comp_r, Rgba::hex(0x2563EB).with_alpha(0.95), comp_h * 0.5);
+            ui_batch.outline(comp_r, Rgba::hex(0xFFFFFF).with_alpha(0.35), comp_h * 0.5, 1.0 * dp);
+        } else {
+            ui_batch.glass(comp_r, comp_h * 0.5, pal.glass_tint, dark, dp, Live::default());
+        }
+        let comp_lbl = if self.nav_heading_up { "Head↑" } else { "North" };
+        let ctw = renderer.measure(comp_lbl, 10.5 * dp, comp_w - 6.0 * dp, Weight::Bold);
+        renderer.text(
+            gl,
+            &mut ui_batch,
+            comp_lbl,
+            comp_r.x + (comp_r.w - ctw) * 0.5,
+            comp_r.y + 21.0 * dp,
+            10.5 * dp,
+            comp_w - 6.0 * dp,
+            if self.nav_heading_up { Rgba::hex(0xFFFFFF) } else { pal.text },
+            Weight::Bold,
+        );
+        self.hits.push(HitBox { rect: comp_r, action: Action::ToggleNavHeadingUp });
+        cy_btn += comp_h + 8.0 * dp;
+
+        // Voice / Mute pill
+        let mut_r = Rect::new(rx_edge - comp_w, cy_btn, comp_w, comp_h);
+        if !banner.muted {
+            ui_batch.rect(mut_r, Rgba::hex(0x059669).with_alpha(0.95), comp_h * 0.5);
+            ui_batch.outline(mut_r, Rgba::hex(0xFFFFFF).with_alpha(0.30), comp_h * 0.5, 1.0 * dp);
+        } else {
+            ui_batch.glass(mut_r, comp_h * 0.5, pal.glass_tint, dark, dp, Live::default());
+        }
+        let mut_lbl = if banner.muted { "Muted" } else { "Voice" };
+        let mtw = renderer.measure(mut_lbl, 10.5 * dp, comp_w - 6.0 * dp, Weight::Bold);
+        renderer.text(
+            gl,
+            &mut ui_batch,
+            mut_lbl,
+            mut_r.x + (mut_r.w - mtw) * 0.5,
+            mut_r.y + 21.0 * dp,
+            10.5 * dp,
+            comp_w - 6.0 * dp,
+            if !banner.muted { Rgba::hex(0xFFFFFF) } else { pal.text },
+            Weight::Bold,
+        );
+        self.hits.push(HitBox { rect: mut_r, action: Action::ToggleGuideMute });
+        cy_btn += comp_h + 8.0 * dp;
+
+        // Zoom + / - circular glass buttons
+        let z_sz = 38.0 * dp;
+        for (lbl, act) in [("+", Action::ZoomIn), ("-", Action::ZoomOut)] {
+            let zr = Rect::new(rx_edge - z_sz, cy_btn, z_sz, z_sz);
+            ui_batch.glass(zr, z_sz * 0.5, pal.glass_tint, dark, dp, Live::default());
+            let zw = renderer.measure(lbl, 16.0 * dp, z_sz - 6.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, lbl, zr.x + (zr.w - zw) * 0.5, zr.y + 24.5 * dp, 16.0 * dp, z_sz - 6.0 * dp, pal.text, Weight::Bold);
+            self.hits.push(HitBox { rect: zr, action: act });
+            cy_btn += z_sz + 8.0 * dp;
+        }
+
+        // Theme toggle pill (White / AMOLED)
+        let th_lbl = if dark { "White" } else { "AMOLED" };
+        let th_w = 56.0 * dp;
+        let th_h = 30.0 * dp;
+        let th_r = Rect::new(rx_edge - th_w, cy_btn, th_w, th_h);
+        ui_batch.glass(th_r, th_h * 0.5, pal.glass_tint, dark, dp, Live::default());
+        let thtw = renderer.measure(th_lbl, 9.8 * dp, th_w - 6.0 * dp, Weight::Bold);
+        renderer.text(gl, &mut ui_batch, th_lbl, th_r.x + (th_r.w - thtw) * 0.5, th_r.y + 18.8 * dp, 9.8 * dp, th_w - 6.0 * dp, pal.text, Weight::Bold);
+        self.hits.push(HitBox { rect: th_r, action: Action::ToggleTheme });
+
+        // 3c. Floating Bottom-Left Re-center / Compass Status Pill (just above Bottom Trip Bar)
+        let rec_y = map_rect.h - 46.0 * dp;
+        if !self.nav_follow_user {
+            let rec_w = 112.0 * dp;
+            let rec_h = 34.0 * dp;
+            let rec_r = Rect::new(12.0 * dp, rec_y, rec_w, rec_h);
+            ui_batch.rect(rec_r, Rgba::hex(0x2563EB), rec_h * 0.5);
+            ui_batch.outline(rec_r, Rgba::hex(0xFFFFFF).with_alpha(0.5), rec_h * 0.5, 1.2 * dp);
+            let rtw = renderer.measure("◎ Re-center", 11.2 * dp, rec_w - 10.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "◎ Re-center", rec_r.x + (rec_r.w - rtw) * 0.5, rec_r.y + 21.5 * dp, 11.2 * dp, rec_w - 10.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            self.hits.push(HitBox { rect: rec_r, action: Action::NavRecenter });
+        } else {
+            let live_lbl = format!(
+                "{} • {:.0}° {}",
+                if self.gps_live { "Offline GPS" } else { "Offline Nav" },
+                hdg,
+                Self::cardinal_8(hdg)
+            );
+            let st_w = (renderer.measure(&live_lbl, 10.2 * dp, 160.0 * dp, Weight::Bold) + 30.0 * dp).clamp(112.0 * dp, 170.0 * dp);
+            let st_h = 32.0 * dp;
+            let st_r = Rect::new(12.0 * dp, rec_y + 2.0 * dp, st_w, st_h);
+            ui_batch.glass(st_r, st_h * 0.5, pal.glass_tint, dark, dp, Live::default());
+            ui_batch.circle(st_r.x + 13.0 * dp, st_r.y + st_h * 0.5, 4.2 * dp, Rgba::hex(0x10B981));
+            renderer.text(gl, &mut ui_batch, &live_lbl, st_r.x + 23.0 * dp, st_r.y + 20.0 * dp, 10.2 * dp, st_w - 28.0 * dp, pal.text, Weight::Bold);
+            self.hits.push(HitBox { rect: st_r, action: Action::NavRecenter });
+        }
+
+        // 3d. Compact Bottom Trip Bar (Google Maps Style — solid AMOLED Black / Pure White)
+        let bar_r = Rect::new(0.0, map_rect.h, sw, bottom_h);
+        ui_batch.rect(bar_r, pal.bg, 0.0);
+        ui_batch.line(0.0, bar_r.y, sw, bar_r.y, 1.0 * dp, pal.border);
+
+        let btn_h = 36.0 * dp;
+        let btn_y = bar_r.y + 19.0 * dp;
+        let gap = 6.0 * dp;
+        let done_w = 50.0 * dp;
+        let chat_w = 50.0 * dp;
+        let next_w = 46.0 * dp;
+        let prev_w = 30.0 * dp;
+
+        let done_r = Rect::new(sw - 12.0 * dp - done_w, btn_y, done_w, btn_h);
+        let chat_r = Rect::new(done_r.x - gap - chat_w, btn_y, chat_w, btn_h);
+        let next_r = Rect::new(chat_r.x - gap - next_w, btn_y, next_w, btn_h);
+        let prev_r = Rect::new(next_r.x - gap - prev_w, btn_y, prev_w, btn_h);
+
+        // Left ETA & target summary
+        let info_w = (prev_r.x - 22.0 * dp).max(90.0 * dp);
+        let eta_col = if dark { Rgba::hex(0x34D399) } else { Rgba::hex(0x047857) };
+        renderer.text(gl, &mut ui_batch, &banner.eta_label, 14.0 * dp, bar_r.y + 30.0 * dp, 15.5 * dp, info_w, eta_col, Weight::Bold);
+        let target_line = format!("Step {}/{} • → {}", banner.step_idx + 1, banner.step_count, banner.target_name);
+        renderer.text(gl, &mut ui_batch, &target_line, 14.0 * dp, bar_r.y + 51.0 * dp, 10.8 * dp, info_w, pal.muted, Weight::Regular);
+
+        // < button
+        let has_prev = banner.step_idx > 0;
+        ui_batch.rect(prev_r, if has_prev { pal.surface_2 } else { pal.surface_2.with_alpha(0.42) }, 11.0 * dp);
+        ui_batch.outline(prev_r, pal.border, 11.0 * dp, 1.0 * dp);
+        let ptw = renderer.measure("<", 12.5 * dp, prev_w - 4.0, Weight::Bold);
+        renderer.text(gl, &mut ui_batch, "<", prev_r.x + (prev_r.w - ptw) * 0.5, prev_r.y + 22.5 * dp, 12.5 * dp, prev_w - 4.0, if has_prev { pal.text } else { pal.muted }, Weight::Bold);
+        if has_prev {
+            self.hits.push(HitBox { rect: prev_r, action: Action::GuidePrevStep });
+        }
+
+        // Next button
+        let has_next = banner.step_idx + 1 < banner.step_count;
+        ui_batch.rect(next_r, if has_next { Rgba::hex(0x2563EB) } else { pal.surface_2.with_alpha(0.42) }, 11.0 * dp);
+        let ntw = renderer.measure("Next", 11.0 * dp, next_w - 4.0, Weight::Bold);
+        renderer.text(gl, &mut ui_batch, "Next", next_r.x + (next_r.w - ntw) * 0.5, next_r.y + 22.2 * dp, 11.0 * dp, next_w - 4.0, if has_next { Rgba::hex(0xFFFFFF) } else { pal.muted }, Weight::Bold);
+        if has_next {
+            self.hits.push(HitBox { rect: next_r, action: Action::GuideNextStep });
+        }
+
+        // Chat button (exits full-screen nav back to split Chat + Map while keeping Saved Trip active)
+        ui_batch.rect(chat_r, pal.surface_2, 11.0 * dp);
+        ui_batch.outline(chat_r, pal.border, 11.0 * dp, 1.0 * dp);
+        let chtw = renderer.measure("Chat", 11.0 * dp, chat_w - 4.0, Weight::Bold);
+        renderer.text(gl, &mut ui_batch, "Chat", chat_r.x + (chat_r.w - chtw) * 0.5, chat_r.y + 22.2 * dp, 11.0 * dp, chat_w - 4.0, pal.text, Weight::Bold);
+        self.hits.push(HitBox { rect: chat_r, action: Action::ExitNavMode });
+
+        // Done button (red — deletes saved trip & exits nav)
+        ui_batch.rect(done_r, Rgba::hex(0xDC2626), 11.0 * dp);
+        let dtw = renderer.measure("Done", 11.0 * dp, done_w - 4.0, Weight::Bold);
+        renderer.text(gl, &mut ui_batch, "Done", done_r.x + (done_r.w - dtw) * 0.5, done_r.y + 22.2 * dp, 11.0 * dp, done_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+        self.hits.push(HitBox { rect: done_r, action: Action::DeleteSavedTrip });
+
+        renderer.draw_layer(gl, &ui_batch, (screen.0 as i32, screen.1 as i32), false);
+    }
+
     pub fn draw(&mut self, gl: &Gl, renderer: &mut Renderer, screen: (u32, u32), scale: f32) {
         renderer.begin_frame();
         self.poll_async(gl);
@@ -1253,6 +1851,18 @@ impl JakApp {
 
         let (sw, sh) = (screen.0 as f32, screen.1 as f32);
         let dp = scale.max(1.0);
+        if (self.last_dp - dp).abs() > 0.05 {
+            let old_dp = self.last_dp;
+            self.last_dp = dp;
+            // If nav mode was entered before the first draw (e.g. CLI --guide), adjust zoom for actual display density!
+            if self.is_nav_mode() && old_dp <= 1.01 && dp > 1.2 {
+                let is_walk = self.saved_trip.as_ref().is_some_and(|g| g.walk_polyline().is_some());
+                let z = self.nav_default_zoom(is_walk);
+                self.zoom = z;
+                self.target_zoom = z;
+                self.nav_dirty = true;
+            }
+        }
         if (self.label_widths_dp - dp).abs() > 0.05 {
             self.label_widths.clear();
             self.label_widths_dp = dp;
@@ -1260,6 +1870,11 @@ impl JakApp {
         let pal = palette_for(self.theme);
         let dark = self.theme == MapTheme::AmoledBlack;
         self.hits.clear();
+
+        if self.is_nav_mode() {
+            self.draw_nav_mode(gl, renderer, screen, dp, dark, &pal);
+            return;
+        }
 
         let portrait = sh > sw * 1.08;
         let (panel_rect, map_rect) = if portrait {
@@ -1615,11 +2230,13 @@ impl JakApp {
             let atw = renderer.measure(banner.arrow, 17.0 * dp, 34.0 * dp, Weight::Bold);
             renderer.text(gl, &mut ui_batch, banner.arrow, ab.x + (ab.w - atw) * 0.5, ab.y + 25.0 * dp, 17.0 * dp, 34.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
 
-            // Top-right compact Voice/Mute + Done (delete) controls
+            // Top-right compact Nav + Voice/Mute + Done (delete) controls
             let done_w = 38.0 * dp;
             let mute_w = 38.0 * dp;
+            let nav_w = 34.0 * dp;
             let done_r = Rect::new(br.x + br.w - done_w - 8.0 * dp, br.y + 8.0 * dp, done_w, 21.0 * dp);
             let mute_r = Rect::new(done_r.x - mute_w - 5.0 * dp, br.y + 8.0 * dp, mute_w, 21.0 * dp);
+            let nav_r = Rect::new(mute_r.x - nav_w - 5.0 * dp, br.y + 8.0 * dp, nav_w, 21.0 * dp);
             ui_batch.rect(done_r, Rgba::hex(0xDC2626).with_alpha(0.92), 10.5 * dp);
             let dtw = renderer.measure("Done", 8.8 * dp, done_w - 4.0, Weight::Bold);
             renderer.text(gl, &mut ui_batch, "Done", done_r.x + (done_r.w - dtw) * 0.5, done_r.y + 13.8 * dp, 8.8 * dp, done_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
@@ -1630,6 +2247,11 @@ impl JakApp {
             let mtw = renderer.measure(mlbl, 8.8 * dp, mute_w - 4.0, Weight::Bold);
             renderer.text(gl, &mut ui_batch, mlbl, mute_r.x + (mute_r.w - mtw) * 0.5, mute_r.y + 13.8 * dp, 8.8 * dp, mute_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
             self.hits.push(HitBox { rect: mute_r, action: Action::ToggleGuideMute });
+
+            ui_batch.rect(nav_r, Rgba::hex(0x2563EB), 10.5 * dp);
+            let nvtw = renderer.measure("Nav", 8.8 * dp, nav_w - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "Nav", nav_r.x + (nav_r.w - nvtw) * 0.5, nav_r.y + 13.8 * dp, 8.8 * dp, nav_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+            self.hits.push(HitBox { rect: nav_r, action: Action::EnterNavMode });
 
             // Bottom-right step controls (< / Next)
             let next_w = 38.0 * dp;
@@ -1653,7 +2275,7 @@ impl JakApp {
 
             // Text block: headline, live instruction, step sub-info
             let tx = ab.x + ab.w + 9.0 * dp;
-            let top_w = (mute_r.x - tx - 6.0 * dp).max(76.0 * dp);
+            let top_w = (nav_r.x - tx - 6.0 * dp).max(66.0 * dp);
             let mid_w = (br.x + br.w - tx - 10.0 * dp).max(110.0 * dp);
             let sub_w = (prev_r.x - tx - 6.0 * dp).max(90.0 * dp);
             renderer.text(gl, &mut ui_batch, &banner.headline, tx, br.y + 21.5 * dp, 11.4 * dp, top_w, b_fg, Weight::Bold);
@@ -1879,21 +2501,34 @@ impl JakApp {
                                 let btn_y = iy + 6.0 * dp;
                                 let btn_h = 30.0 * dp;
                                 if self.is_current_route_saved() {
-                                    let del_w = 68.0 * dp;
-                                    let st_r = Rect::new(tx0, btn_y, text_w - del_w - 6.0 * dp, btn_h);
-                                    let del_r = Rect::new(tx0 + text_w - del_w, btn_y, del_w, btn_h);
+                                    let del_w = 64.0 * dp;
+                                    let nav_btn_w = 78.0 * dp;
+                                    let st_w = (text_w - del_w - nav_btn_w - 12.0 * dp).max(80.0 * dp);
+                                    let st_r = Rect::new(tx0, btn_y, st_w, btn_h);
+                                    let nav_r = Rect::new(st_r.x + st_w + 6.0 * dp, btn_y, nav_btn_w, btn_h);
+                                    let del_r = Rect::new(nav_r.x + nav_btn_w + 6.0 * dp, btn_y, del_w, btn_h);
                                     draw_clipped_card(&mut ui_batch, st_r, 9.0 * dp, pal.green_bg, Some(Rgba::hex(0x059669)), 1.0 * dp);
                                     let step_info = self
                                         .saved_trip
                                         .as_ref()
-                                        .map(|g| format!("Saved Trip Active • Step {}/{}", g.state.current_step + 1, g.steps.len().max(1)))
-                                        .unwrap_or_else(|| "Saved Trip Active".to_string());
-                                    let stw = renderer.measure(&step_info, 10.2 * dp, st_r.w - 10.0 * dp, Weight::Bold);
-                                    renderer.text(gl, &mut ui_batch, &step_info, st_r.x + (st_r.w - stw) * 0.5, st_r.y + 19.2 * dp, 10.2 * dp, st_r.w - 10.0 * dp, pal.green_text, Weight::Bold);
+                                        .map(|g| format!("Saved • Step {}/{}", g.state.current_step + 1, g.steps.len().max(1)))
+                                        .unwrap_or_else(|| "Saved Trip".to_string());
+                                    let stw = renderer.measure(&step_info, 10.0 * dp, st_r.w - 8.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, &step_info, st_r.x + (st_r.w - stw) * 0.5, st_r.y + 19.2 * dp, 10.0 * dp, st_r.w - 8.0 * dp, pal.green_text, Weight::Bold);
+                                    if st_r.y + st_r.h > chat_top && st_r.y < chat_bottom {
+                                        self.hits.push(HitBox { rect: st_r, action: Action::EnterNavMode });
+                                    }
+
+                                    draw_clipped_card(&mut ui_batch, nav_r, 9.0 * dp, Rgba::hex(0x2563EB), None, 0.0);
+                                    let ntw = renderer.measure("Nav Map", 10.0 * dp, nav_btn_w - 6.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, "Nav Map", nav_r.x + (nav_r.w - ntw) * 0.5, nav_r.y + 19.2 * dp, 10.0 * dp, nav_btn_w - 6.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+                                    if nav_r.y + nav_r.h > chat_top && nav_r.y < chat_bottom {
+                                        self.hits.push(HitBox { rect: nav_r, action: Action::EnterNavMode });
+                                    }
 
                                     draw_clipped_card(&mut ui_batch, del_r, 9.0 * dp, Rgba::hex(0xDC2626), None, 0.0);
-                                    let dtw = renderer.measure("Delete", 10.2 * dp, del_w - 8.0 * dp, Weight::Bold);
-                                    renderer.text(gl, &mut ui_batch, "Delete", del_r.x + (del_r.w - dtw) * 0.5, del_r.y + 19.2 * dp, 10.2 * dp, del_w - 8.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+                                    let dtw = renderer.measure("Delete", 10.0 * dp, del_w - 6.0 * dp, Weight::Bold);
+                                    renderer.text(gl, &mut ui_batch, "Delete", del_r.x + (del_r.w - dtw) * 0.5, del_r.y + 19.2 * dp, 10.0 * dp, del_w - 6.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
                                     if del_r.y + del_r.h > chat_top && del_r.y < chat_bottom {
                                         self.hits.push(HitBox { rect: del_r, action: Action::DeleteSavedTrip });
                                     }
