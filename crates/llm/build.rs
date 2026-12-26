@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(jak_has_llama)");
+    println!("cargo::rustc-check-cfg=cfg(jak_has_coreml)");
     println!("cargo:rerun-if-changed=cpp/jak_llama.cpp");
+    println!("cargo:rerun-if-changed=cpp/jak_coreml.mm");
     println!("cargo:rerun-if-env-changed=JAK_LLAMA_SRC");
     println!("cargo:rerun-if-env-changed=JAK_LLAMA_BUILD");
 
@@ -64,6 +66,19 @@ fn main() {
         build.flag_if_supported("-march=armv8.2-a+fp16");
     }
     build.compile("jak_llama_bridge");
+
+    if target_os == "ios" || target_os == "macos" {
+        let mut cm = cc::Build::new();
+        cm.cpp(true)
+            .file("cpp/jak_coreml.mm")
+            .include(llama_src.join("include"))
+            .include(llama_src.join("ggml/include"))
+            .flag("-std=c++17")
+            .flag("-fobjc-arc")
+            .warnings(false);
+        cm.compile("jak_coreml_bridge");
+        println!("cargo:rustc-cfg=jak_has_coreml");
+    }
 
     println!("cargo:rustc-cfg=jak_has_llama");
     println!("cargo:rustc-link-search=native={}", llama_build.join("src").display());
@@ -139,6 +154,7 @@ fn main() {
                 println!("cargo:rustc-link-lib=framework=Metal");
                 println!("cargo:rustc-link-lib=framework=MetalKit");
             }
+            println!("cargo:rustc-link-lib=framework=CoreML");
             println!("cargo:rustc-link-lib=framework=Accelerate");
             println!("cargo:rustc-link-lib=framework=Foundation");
         }

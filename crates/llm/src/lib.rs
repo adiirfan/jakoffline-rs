@@ -704,17 +704,9 @@ impl LocalAssistant {
             return None;
         }
         let prompt = self.build_qwen35_tool_prompt(user_text);
-        let lower = user_text.to_lowercase();
-        let needs_extra_params = lower.contains("jam ")
-            || lower.contains("pukul ")
-            || lower.contains("brt")
-            || lower.contains(':')
-            || lower.contains("pagi")
-            || lower.contains("malam")
-            || lower.contains("duduk")
-            || lower.contains("kursi")
-            || lower.contains("seat");
-        let mode = if needs_extra_params { 1 } else { 2 };
+        // Mode 2 (fast-jump) forces structured <tool_call><function=find_route> XML and peeks
+        // after destination so waypoints / prefer_seat / time / brt_only still emit cleanly!
+        let mode = 2;
         let t0 = Instant::now();
         let llm = self.embedded.as_mut()?;
         let backend = llm.backend_name.clone();
@@ -1453,14 +1445,16 @@ mod tests {
     #[test]
     #[ignore]
     fn eval_lora_v3_regression_multistop_and_seat() {
-        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        let db = std::env::var("JAK_EVAL_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db"));
         let gguf = std::env::var("JAK_EVAL_GGUF")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v3-Q4_K_M.gguf"));
-        assert!(db.is_file(), "DB missing");
-        assert!(gguf.is_file(), "GGUF missing: {}", gguf.display());
+        assert!(db.is_file(), "DB missing: {}", db.display());
+        assert!(gguf.exists(), "Model missing: {}", gguf.display());
 
-        let router = TransitRouter::open(db).expect("load db");
+        let router = TransitRouter::open(&db).expect("load db");
         let mut a = LocalAssistant::with_model(Some(gguf), None);
         assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
 

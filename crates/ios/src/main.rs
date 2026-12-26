@@ -250,15 +250,30 @@ mod ios_app {
             fn app_did_become_active(&self, _note: &NSNotification) {
                 LIVE.with(|slot| {
                     if let Some(rc) = slot.borrow().as_ref() {
-                        if let Some(mgr) = rc.borrow().loc_mgr.as_ref() {
-                            unsafe {
-                                let _: () = msg_send![&**mgr, stopUpdatingLocation];
-                                let _: () = msg_send![&**mgr, startUpdatingLocation];
-                            }
+                        let live = rc.borrow();
+                        if let Some(mgr) = live.loc_mgr.as_ref() {
+                            configure_core_location(mgr, live.last_nav_mode, true);
                         }
                     }
                 });
                 post(Ev::Wake);
+            }
+
+            #[unsafe(method(appDidEnterBackground:))]
+            fn app_did_enter_background(&self, _note: &NSNotification) {
+                LIVE.with(|slot| {
+                    if let Some(rc) = slot.borrow().as_ref() {
+                        let live = rc.borrow();
+                        if !live.last_nav_mode {
+                            if let Some(mgr) = live.loc_mgr.as_ref() {
+                                unsafe {
+                                    let _: () = msg_send![&**mgr, stopUpdatingLocation];
+                                    let _: () = msg_send![&**mgr, stopUpdatingHeading];
+                                }
+                            }
+                        }
+                    }
+                });
             }
 
             #[unsafe(method(locationManager:didUpdateLocations:))]
@@ -293,8 +308,20 @@ mod ios_app {
             #[unsafe(method(locationManagerDidChangeAuthorization:))]
             fn did_change_auth(&self, mgr: *mut AnyObject) {
                 if !mgr.is_null() {
-                    let _: () = unsafe { msg_send![mgr, startUpdatingLocation] };
-                    let _: () = unsafe { msg_send![mgr, startUpdatingHeading] };
+                    let nav = LIVE.with(|slot| {
+                        slot.borrow().as_ref().map(|rc| rc.borrow().last_nav_mode).unwrap_or(false)
+                    });
+                    unsafe {
+                        let _: () = msg_send![mgr, setDesiredAccuracy: if nav { 10.0f64 } else { 100.0f64 }];
+                        let _: () = msg_send![mgr, setDistanceFilter: if nav { 3.0f64 } else { 50.0f64 }];
+                        let _: () = msg_send![mgr, setHeadingFilter: 3.0f64];
+                        let _: () = msg_send![mgr, startUpdatingLocation];
+                        if nav {
+                            let _: () = msg_send![mgr, startUpdatingHeading];
+                        } else {
+                            let _: () = msg_send![mgr, stopUpdatingHeading];
+                        }
+                    }
                 }
             }
         }
@@ -541,6 +568,26 @@ mod ios_app {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn configure_core_location(mgr: &Retained<AnyObject>, high_power: bool, restart_fix: bool) {
+        unsafe {
+            // Adaptive battery mode:
+            // - Navigation Mode: 10 m GPS accuracy, 3 m filter, compass heading ON (3 deg filter)
+            // - Idle / Chat Mode: 100 m low-power GPS, 50 m filter, compass heading OFF!
+            let _: () = msg_send![&**mgr, setDesiredAccuracy: if high_power { 10.0f64 } else { 100.0f64 }];
+            let _: () = msg_send![&**mgr, setDistanceFilter: if high_power { 3.0f64 } else { 50.0f64 }];
+            let _: () = msg_send![&**mgr, setHeadingFilter: 3.0f64];
+            if restart_fix {
+                let _: () = msg_send![&**mgr, stopUpdatingLocation];
+            }
+            let _: () = msg_send![&**mgr, startUpdatingLocation];
+            if high_power {
+                let _: () = msg_send![&**mgr, startUpdatingHeading];
+            } else {
+                let _: () = msg_send![&**mgr, stopUpdatingHeading];
+            }
+        }
+    }
+
     fn start_core_location(ticker: &JakTicker) -> Option<Retained<AnyObject>> {
         let cls = AnyClass::get(c"CLLocationManager")?;
         let mgr: Retained<AnyObject> = unsafe {
@@ -550,11 +597,9 @@ mod ios_app {
         };
         unsafe {
             let _: () = msg_send![&*mgr, setDelegate: ticker];
-            let _: () = msg_send![&*mgr, setDesiredAccuracy: 10.0f64];
             let _: () = msg_send![&*mgr, requestWhenInUseAuthorization];
-            let _: () = msg_send![&*mgr, startUpdatingLocation];
-            let _: () = msg_send![&*mgr, startUpdatingHeading];
         }
+        configure_core_location(&mgr, false, false);
         Some(mgr)
     }
 
@@ -672,8 +717,17 @@ mod ios_app {
             seed_db
         };
         let pm_path = res_dir.join("jakarta.pmtiles");
+        // Prefer Apple Neural Engine (CoreML) bundle when present on physical iOS devices;
+        // gracefully fall back to GGUF (Metal / BLAS) otherwise.
+        let ane_candidate = res_dir.join("qwen3_5_0_8b_ane");
         let gguf_candidate = res_dir.join("tj-qwen35-0.8b-Q4_K_M.gguf");
-        let model_path = if gguf_candidate.is_file() { Some(gguf_candidate) } else { None };
+        let model_path = if ane_candidate.join("chunk_a.mlmodelc").exists() {
+            Some(ane_candidate)
+        } else if gguf_candidate.is_file() {
+            Some(gguf_candidate)
+        } else {
+            None
+        };
 
         let mut initial_theme = MapTheme::AmoledBlack;
         let mut initial_query: Option<String> = None;
@@ -789,6 +843,13 @@ mod ios_app {
                 addObserver: &*ticker,
                 selector: sel!(appDidBecomeActive:),
                 name: ns_string!("UIApplicationDidBecomeActiveNotification"),
+                object: std::ptr::null::<AnyObject>()
+            ];
+            let _: () = msg_send![
+                &*nc,
+                addObserver: &*ticker,
+                selector: sel!(appDidEnterBackground:),
+                name: ns_string!("UIApplicationDidEnterBackgroundNotification"),
                 object: std::ptr::null::<AnyObject>()
             ];
         }
@@ -994,6 +1055,9 @@ mod ios_app {
             live.composer.bar.setHidden(nav_mode);
             if nav_mode {
                 let _: Bool = unsafe { msg_send![&*live.composer.field, resignFirstResponder] };
+            }
+            if let Some(mgr) = live.loc_mgr.as_ref() {
+                configure_core_location(mgr, nav_mode, false);
             }
         }
 

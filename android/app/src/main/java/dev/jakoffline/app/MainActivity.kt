@@ -82,6 +82,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     private var pendingIntentQuery: String? = null
     private var lastDarkTheme = true
     private var lastNavMode = false
+    private var gpsHighPower = false
+    private var gpsActive = false
+    private var compassRegistered = false
     private var lastKbInset = 0
     private var baseSafeBottomPx = 0
     private var tts: TextToSpeech? = null
@@ -219,22 +222,48 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
 
     override fun onResume() {
         super.onResume()
-        // Re-sync GPS listener & freshest location whenever returning from background
+        val nav = try { nativeIsNavMode() } catch (_: Exception) { false }
+        lastNavMode = nav
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
             || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         ) {
-            startOfflineGps()
+            startOfflineGps(highPower = nav)
         }
-        val sm = sensorManager ?: return
-        val rot = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        if (rot != null) {
-            sm.registerListener(this, rot, SensorManager.SENSOR_DELAY_UI)
-        }
+        updateCompassSubscription(enable = nav)
     }
 
     override fun onPause() {
         super.onPause()
-        sensorManager?.unregisterListener(this)
+        updateCompassSubscription(enable = false)
+        // Stop GPS radio completely in background unless active turn-by-turn navigation is running
+        if (!lastNavMode) {
+            stopOfflineGps()
+        }
+    }
+
+    private fun updateCompassSubscription(enable: Boolean) {
+        if (enable == compassRegistered) return
+        val sm = sensorManager ?: return
+        if (enable) {
+            val rot = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            if (rot != null) {
+                sm.registerListener(this, rot, SensorManager.SENSOR_DELAY_UI)
+                compassRegistered = true
+            }
+        } else {
+            sm.unregisterListener(this)
+            compassRegistered = false
+        }
+    }
+
+    private fun stopOfflineGps() {
+        if (!gpsActive) return
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        try {
+            lm.removeUpdates(this)
+        } catch (_: Exception) {
+        }
+        gpsActive = false
     }
 
     override fun onDestroy() {
@@ -390,6 +419,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
             if (nav) {
                 dismissKeyboard()
             }
+            // Adaptive battery saver: high-accuracy GPS + compass ONLY during Navigation Mode!
+            updateCompassSubscription(enable = nav)
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            ) {
+                startOfflineGps(highPower = nav)
+            }
         }
     }
 
@@ -451,7 +487,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
         }
     }
 
-    private fun startOfflineGps() {
+    private fun startOfflineGps(highPower: Boolean = false) {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
             && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -463,6 +499,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
         }
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         try {
+            if (gpsActive && gpsHighPower == highPower) {
+                // Already subscribed at the requested power tier; just check for a fresher cached fix
+                val providers = mutableListOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) providers.add(0, LocationManager.FUSED_PROVIDER)
+                var best: Location? = null
+                for (p in providers) {
+                    val loc = try { lm.getLastKnownLocation(p) } catch (_: Exception) { null }
+                    if (loc != null && (best == null || loc.time > best.time)) best = loc
+                }
+                if (best != null) {
+                    nativeSetGps(best.latitude, best.longitude)
+                    requestDraw()
+                }
+                return
+            }
+            if (gpsActive) {
+                try { lm.removeUpdates(this) } catch (_: Exception) {}
+                gpsActive = false
+            }
             val providers = mutableListOf(
                 LocationManager.GPS_PROVIDER,
                 LocationManager.NETWORK_PROVIDER,
@@ -486,15 +541,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
                 nativeSetGps(best.latitude, best.longitude)
                 requestDraw()
             }
+            // Adaptive battery intervals:
+            // - Navigation mode: 2.5s / 5m for smooth turn-by-turn tracking
+            // - Idle / Chat mode: 30s / 50m so GPS stays fresh when moving without draining battery
+            val minTimeMs = if (highPower) 2500L else 30_000L
+            val minDistM = if (highPower) 5f else 50f
             for (p in providers) {
                 if (p == LocationManager.PASSIVE_PROVIDER) continue
                 try {
                     if (lm.isProviderEnabled(p)) {
-                        lm.requestLocationUpdates(p, 2500L, 5f, this)
+                        lm.requestLocationUpdates(p, minTimeMs, minDistM, this)
                     }
                 } catch (_: Exception) {
                 }
             }
+            gpsHighPower = highPower
+            gpsActive = true
         } catch (_: SecurityException) {
         }
     }
@@ -502,7 +564,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_LOC && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startOfflineGps()
+            startOfflineGps(highPower = lastNavMode)
         }
     }
 
