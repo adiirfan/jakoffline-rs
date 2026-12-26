@@ -20,6 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 struct AndroidState {
     data_dir: PathBuf,
+    model_dir: PathBuf,
     model_path: Option<PathBuf>,
     density: f32,
     safe_top: f32,
@@ -44,6 +45,7 @@ fn state() -> &'static Mutex<AndroidState> {
     STATE.get_or_init(|| {
         Mutex::new(AndroidState {
             data_dir: PathBuf::new(),
+            model_dir: PathBuf::new(),
             model_path: None,
             density: 2.75,
             safe_top: 0.0,
@@ -158,6 +160,24 @@ pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeInit(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeSetModelDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    model_dir: JString,
+) {
+    let dir_s: String = env.get_string(&model_dir).map(|s| s.into()).unwrap_or_default();
+    if dir_s.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(dir_s);
+    let mut st = state().lock().unwrap();
+    st.model_dir = p.clone();
+    if let Some(app) = &mut st.app {
+        app.set_model_download_dir(p);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeSurfaceCreated(
     env: JNIEnv,
     _cls: JClass,
@@ -226,6 +246,12 @@ pub extern "system" fn Java_dev_jakoffline_app_MainActivity_nativeSurfaceCreated
                     app.set_safe_insets(st.safe_top, st.safe_bottom);
                     app.set_native_composer(true);
                     app.set_storage_dir(st.data_dir.clone());
+                    let mdir = if !st.model_dir.as_os_str().is_empty() {
+                        st.model_dir.clone()
+                    } else {
+                        st.data_dir.clone()
+                    };
+                    app.set_model_download_dir(mdir);
                     if let Some((lat, lon)) = st.last_gps {
                         app.set_gps(lat, lon);
                     }

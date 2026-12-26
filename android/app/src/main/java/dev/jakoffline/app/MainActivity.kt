@@ -52,6 +52,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     }
 
     private external fun nativeInit(dataDir: String, modelPath: String, density: Float, safeTop: Float, safeBottom: Float)
+    private external fun nativeSetModelDir(modelDir: String)
     private external fun nativeSurfaceCreated(surface: Surface)
     private external fun nativeSurfaceChanged(w: Int, h: Int)
     private external fun nativeSurfaceDestroyed()
@@ -116,6 +117,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
         baseSafeBottomPx = if (navId > 0) resources.getDimensionPixelSize(navId).coerceAtMost((24f * density).roundToInt()) else (12f * density).roundToInt()
 
         nativeInit(filesDir.absolutePath, modelPath, density, statusBarPx, baseSafeBottomPx.toFloat())
+        val modelDir = (getExternalFilesDir(null) ?: filesDir).absolutePath
+        nativeSetModelDir(modelDir)
         pendingIntentQuery = intent?.getStringExtra("query")?.takeIf { it.isNotBlank() }
 
         scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {

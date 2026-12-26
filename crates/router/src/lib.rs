@@ -1813,6 +1813,154 @@ impl TransitRouter {
             }
         }
 
+        // Late-night / after-hours AMARI closest-stop fallback:
+        // When daytime routes (e.g. T31 / 1A ending at 22:00) are inactive, route via the closest
+        // stops served by active 24h AMARI night buses (Corridors 1–14) / active night transit!
+        let mut amari_used_orig = false;
+        let mut amari_used_dest = false;
+        let mut amari_single_stop_note: Option<String> = None;
+        if all_cands.is_empty() && !active_trips.is_empty() {
+            let mut active_stop_ids: HashSet<&str> = HashSet::new();
+            let mut amari_brt_stop_ids: HashSet<&str> = HashSet::new();
+            for tid in active_trips.keys() {
+                let is_brt_trip = self
+                    .trips
+                    .get(tid)
+                    .and_then(|t| self.routes.get(&t.route_id))
+                    .is_some_and(|r| r.category == "BRT");
+                if let Some(stops_seq) = self.trip_stops.get(tid) {
+                    for ts in stops_seq {
+                        active_stop_ids.insert(ts.0.as_str());
+                        if is_brt_trip {
+                            amari_brt_stop_ids.insert(ts.0.as_str());
+                        }
+                    }
+                }
+            }
+
+            let nearest_active_seeds = |lat: f64, lon: f64, prefer_brt_only: bool| -> HashMap<String, SeedStop> {
+                let pool = if prefer_brt_only && !amari_brt_stop_ids.is_empty() {
+                    &amari_brt_stop_ids
+                } else {
+                    &active_stop_ids
+                };
+                let mut dists: Vec<(f64, &Stop)> = self
+                    .stops
+                    .values()
+                    .filter(|s| pool.contains(s.stop_id.as_str()))
+                    .map(|s| (haversine_m(lat, lon, s.lat, s.lon), s))
+                    .filter(|(d, _)| *d <= 30_000.0)
+                    .collect();
+                dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut out = HashMap::new();
+                for (d, s) in dists.into_iter().take(6) {
+                    let wm = (d * 1.25).round() as i32;
+                    let ws = if wm > 1200 {
+                        ((wm as f64) / 6.9).round().max(60.0) as i32 // ojek/motor ~25 km/h
+                    } else {
+                        ((wm as f64) / 1.33).round().max(1.0) as i32
+                    };
+                    out.insert(
+                        s.stop_id.clone(),
+                        SeedStop {
+                            stop_id: s.stop_id.clone(),
+                            walk_m: wm,
+                            walk_sec: ws,
+                            is_brt: s.is_brt,
+                            cross_mode_pen: 0.0,
+                        },
+                    );
+                }
+                out
+            };
+
+            let orig_has_active = orig_seeds.keys().any(|sid| active_stop_ids.contains(sid.as_str()));
+            let dest_has_active = dest_seeds.keys().any(|sid| active_stop_ids.contains(sid.as_str()));
+
+            let amari_orig = if orig_has_active {
+                orig_seeds.clone()
+            } else {
+                amari_used_orig = true;
+                nearest_active_seeds(orig_coord[1], orig_coord[0], true)
+            };
+            let amari_dest = if dest_has_active {
+                dest_seeds.clone()
+            } else {
+                amari_used_dest = true;
+                nearest_active_seeds(dest_coord[1], dest_coord[0], true)
+            };
+
+            if !amari_orig.is_empty() && !amari_dest.is_empty() {
+                all_cands.extend(self.run_raptor_pass(
+                    &amari_orig,
+                    &amari_dest,
+                    &active_trips,
+                    max_tr.max(3),
+                    false,
+                    &soft_av,
+                    0.0,
+                    orig_coord,
+                    dest_coord,
+                    orig_matched.as_deref(),
+                    dest_matched.as_deref(),
+                ));
+                if !opts.brt_only {
+                    all_cands.extend(self.run_raptor_pass(
+                        &amari_orig,
+                        &amari_dest,
+                        &active_trips,
+                        max_tr.max(3),
+                        true,
+                        &soft_av,
+                        0.0,
+                        orig_coord,
+                        dest_coord,
+                        orig_matched.as_deref(),
+                        dest_matched.as_deref(),
+                    ));
+                }
+            }
+            // If still empty (e.g. both ends had an active non-AMARI stop or mapped to the same AMARI stop),
+            // retry with both ends expanded to nearest active stops, and otherwise report the closest AMARI stop.
+            if all_cands.is_empty() {
+                let both_o = nearest_active_seeds(orig_coord[1], orig_coord[0], false);
+                let both_d = nearest_active_seeds(dest_coord[1], dest_coord[0], false);
+                if !both_o.is_empty() && !both_d.is_empty() {
+                    amari_used_orig = !orig_has_active || both_o.keys().all(|k| !orig_seeds.contains_key(k));
+                    amari_used_dest = !dest_has_active || both_d.keys().all(|k| !dest_seeds.contains_key(k));
+                    all_cands.extend(self.run_raptor_pass(
+                        &both_o,
+                        &both_d,
+                        &active_trips,
+                        max_tr.max(3),
+                        false,
+                        &soft_av,
+                        0.0,
+                        orig_coord,
+                        dest_coord,
+                        orig_matched.as_deref(),
+                        dest_matched.as_deref(),
+                    ));
+                }
+                if all_cands.is_empty() {
+                    if let Some((best_d, best_s)) = self
+                        .stops
+                        .values()
+                        .filter(|s| amari_brt_stop_ids.contains(s.stop_id.as_str()))
+                        .map(|s| (haversine_m(orig_coord[1], orig_coord[0], s.lat, s.lon), s))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                    {
+                        amari_single_stop_note = Some(format!(
+                            "Regular daytime buses ended ({}). Closest active AMARI stop is {} ({:.1} km away).",
+                            query_hhmm,
+                            best_s.name,
+                            best_d * 1.25 / 1000.0
+                        ));
+                    }
+                }
+            }
+        }
+
         let excl: HashSet<Vec<String>> = opts
             .exclude_combos
             .iter()
@@ -1911,7 +2059,46 @@ impl TransitRouter {
         for (i, o) in chosen.iter_mut().enumerate() {
             o.option = i + 1;
             self.populate_parallel_alt_routes(o, &active_trips);
+            if amari_used_orig {
+                if let Some(ws) = &mut o.walk_start {
+                    ws.label = "Nearest AMARI stop".to_string();
+                }
+            }
+            if amari_used_dest {
+                if let Some(we) = &mut o.walk_end {
+                    we.label = "Nearest AMARI stop".to_string();
+                }
+            }
         }
+
+        let fallback_warning = if !chosen.is_empty() && (amari_used_orig || amari_used_dest) {
+            let opt0 = &chosen[0];
+            let fmt_dist = |m: i32| {
+                if m >= 1000 { format!("{:.1} km", m as f64 / 1000.0) } else { format!("{m} m") }
+            };
+            match (amari_used_orig, amari_used_dest) {
+                (true, true) => {
+                    let s1 = opt0.legs.first().map(|l| l.board_stop.as_str()).unwrap_or("AMARI");
+                    let d1 = opt0.walk_start.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
+                    let s2 = opt0.legs.last().map(|l| l.alight_stop.as_str()).unwrap_or("AMARI");
+                    let d2 = opt0.walk_end.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): closest stops {s1} ({d1}) → {s2} ({d2})."))
+                }
+                (true, false) => {
+                    let s1 = opt0.legs.first().map(|l| l.board_stop.as_str()).unwrap_or("AMARI");
+                    let d1 = opt0.walk_start.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): closest active AMARI stop from {orig_name} is {s1} ({d1})."))
+                }
+                (false, true) => {
+                    let s2 = opt0.legs.last().map(|l| l.alight_stop.as_str()).unwrap_or("AMARI");
+                    let d2 = opt0.walk_end.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): closest active AMARI stop to {dest_name} is {s2} ({d2})."))
+                }
+                (false, false) => None,
+            }
+        } else {
+            amari_single_stop_note
+        };
 
         RouteResponse {
             status: if chosen.is_empty() { "no_route" } else { "ok" }.to_string(),
@@ -1921,7 +2108,7 @@ impl TransitRouter {
             origin_coord: orig_coord,
             destination_coord: dest_coord,
             query_time: query_hhmm,
-            warning: None,
+            warning: fallback_warning,
             candidates: vec![],
             options: chosen,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2114,6 +2301,7 @@ impl TransitRouter {
             o.option = i + 1;
         }
 
+        let seg_warnings: Vec<String> = segs.iter().filter_map(|s| s.warning.clone()).collect();
         RouteResponse {
             status: "ok".to_string(),
             origin: segs[0].origin.clone(),
@@ -2122,7 +2310,7 @@ impl TransitRouter {
             origin_coord: segs[0].origin_coord,
             destination_coord: segs.last().unwrap().destination_coord,
             query_time: start_hhmm,
-            warning: None,
+            warning: if seg_warnings.is_empty() { None } else { Some(seg_warnings.join(" ")) },
             candidates: vec![],
             options: chosen,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2306,5 +2494,44 @@ mod tests {
             res3.options[0].legs[0].route
         );
         assert_eq!(res3.options[0].legs[0].board_stop, "Shelter PIK 2");
+    }
+
+    #[test]
+    fn test_amari_closest_stop_night_fallback() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        for tm in ["22:30", "01:30"] {
+            let mut opts = RouteQueryOptions::default();
+            opts.time_str = Some(tm.to_string());
+            for (o, d) in [
+                ("Halte Layur", "PIK 2"),
+                ("PIK 2", "Blok M"),
+                ("Tanjung Duren", "PIK 2"),
+            ] {
+                let res = router.find_route(o, d, &opts);
+                let legs: Vec<String> = res
+                    .options
+                    .first()
+                    .map(|opt| opt.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect())
+                    .unwrap_or_default();
+                println!("[{tm}] {o} -> {d}: status={} warn={:?} legs={}", res.status, res.warning, legs.join(" -> "));
+                assert_eq!(res.status, "ok", "AMARI fallback failed for {o} -> {d} at {tm}");
+                assert!(!res.options.is_empty());
+                assert!(res.warning.as_deref().is_some_and(|w| w.contains("AMARI")));
+            }
+            let multi = router.find_multi_route(
+                &["PIK 2".to_string(), "Senayan".to_string(), "Manggarai".to_string()],
+                &opts,
+            );
+            println!("[{tm}] MULTI PIK 2->Senayan->Manggarai: status={} warn={:?} legs={}",
+                multi.status,
+                multi.warning,
+                multi.options.first().map(|o| o.legs.iter().map(|l| l.route.as_str()).collect::<Vec<_>>().join(" -> ")).unwrap_or_default()
+            );
+            assert_eq!(multi.status, "ok");
+        }
     }
 }

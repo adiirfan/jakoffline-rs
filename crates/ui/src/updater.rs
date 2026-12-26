@@ -12,11 +12,174 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/adiirfan/jakoffline-rs/releases/download/db-latest/db_manifest.json";
+
+pub const MODEL_FILENAME: &str = "tj-qwen35-0.8b-Q4_K_M.gguf";
+pub const MODEL_EXPECTED_BYTES: u64 = 529_296_832;
+pub const DEFAULT_MODEL_URL: &str =
+    "https://huggingface.co/sebekblessing/jakoffline-qwen3.5-0.8b/resolve/main/tj-qwen35-0.8b-Q4_K_M.gguf";
+pub const FALLBACK_MODEL_URL: &str =
+    "https://github.com/adiirfan/jakoffline-rs/releases/download/v0.3.0/tj-qwen35-0.8b-Q4_K_M.gguf";
+
+#[derive(Clone, Debug)]
+pub enum ModelDownloadEvent {
+    Progress { downloaded: u64, total: u64 },
+    Finished(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+pub fn spawn_model_download(
+    dest_dir: PathBuf,
+    tx: Sender<ModelDownloadEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("jak-model-dl".to_string())
+        .spawn(move || {
+            match run_model_download(&dest_dir, &tx, &cancel) {
+                Ok(path) => {
+                    let _ = tx.send(ModelDownloadEvent::Finished(path));
+                }
+                Err(msg) if msg == "cancelled" => {
+                    let _ = tx.send(ModelDownloadEvent::Cancelled);
+                }
+                Err(msg) => {
+                    let _ = tx.send(ModelDownloadEvent::Failed(msg));
+                }
+            }
+        });
+}
+
+fn run_model_download(
+    dest_dir: &Path,
+    tx: &Sender<ModelDownloadEvent>,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Storage error: {e}"))?;
+    let final_path = dest_dir.join(MODEL_FILENAME);
+    let part_path = dest_dir.join(format!("{MODEL_FILENAME}.part"));
+    let _ = std::fs::remove_file(&part_path);
+
+    let mut urls: Vec<String> = Vec::new();
+    if let Ok(u) = std::env::var("JAK_MODEL_URL") {
+        let t = u.trim();
+        if !t.is_empty() {
+            urls.push(t.to_string());
+        }
+    }
+    urls.push(DEFAULT_MODEL_URL.to_string());
+    urls.push(FALLBACK_MODEL_URL.to_string());
+
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(25)))
+        .max_redirects(10)
+        .build();
+    let agent: ureq::Agent = cfg.into();
+
+    let mut last_err = "Download failed (offline?)".to_string();
+    for url in &urls {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let resp = match agent.get(url).header("User-Agent", "JakOffline/1.0").call() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[jak-model-dl] fetch error for {url}: {e}");
+                last_err = "Download failed (check internet)".to_string();
+                continue;
+            }
+        };
+        let mut resp = resp;
+        let total = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 100_000_000)
+            .unwrap_or(MODEL_EXPECTED_BYTES);
+
+        let mut out_file =
+            File::create(&part_path).map_err(|e| format!("Cannot create file: {e}"))?;
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = [0u8; 65536];
+        let mut downloaded: u64 = 0;
+        let mut magic = [0u8; 4];
+        let mut magic_got: usize = 0;
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_emit_bytes: u64 = 0;
+        let _ = tx.send(ModelDownloadEvent::Progress { downloaded: 0, total });
+
+        let mut stream_err: Option<String> = None;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                stream_err = Some("cancelled".to_string());
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if magic_got < 4 {
+                        let take = (4 - magic_got).min(n);
+                        magic[magic_got..magic_got + take].copy_from_slice(&buf[..take]);
+                        magic_got += take;
+                        if magic_got == 4 && &magic != b"GGUF" {
+                            stream_err = Some("Invalid model file (not GGUF)".to_string());
+                            break;
+                        }
+                    }
+                    if let Err(e) = out_file.write_all(&buf[..n]) {
+                        stream_err = Some(format!("Disk write error: {e}"));
+                        break;
+                    }
+                    downloaded += n as u64;
+                    if downloaded.saturating_sub(last_emit_bytes) >= 2 * 1024 * 1024
+                        || last_emit.elapsed() >= Duration::from_millis(350)
+                    {
+                        last_emit = Instant::now();
+                        last_emit_bytes = downloaded;
+                        let _ = tx.send(ModelDownloadEvent::Progress { downloaded, total });
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("Network error: {e}"));
+                    break;
+                }
+            }
+        }
+        drop(out_file);
+
+        if let Some(err) = stream_err {
+            let _ = std::fs::remove_file(&part_path);
+            if err == "cancelled" {
+                return Err(err);
+            }
+            last_err = err;
+            continue;
+        }
+        if downloaded < 100_000_000 || &magic != b"GGUF" {
+            let _ = std::fs::remove_file(&part_path);
+            last_err = "Incomplete model download".to_string();
+            continue;
+        }
+        let _ = std::fs::remove_file(&final_path);
+        std::fs::rename(&part_path, &final_path)
+            .map_err(|e| format!("Failed to save model: {e}"))?;
+        let _ = tx.send(ModelDownloadEvent::Progress {
+            downloaded,
+            total: downloaded,
+        });
+        return Ok(final_path);
+    }
+    Err(last_err)
+}
 
 /// Allowed auto-update check intervals in hours (0 = manual only).
 pub const INTERVAL_OPTIONS: &[(u32, &str)] = &[

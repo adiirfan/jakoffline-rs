@@ -154,6 +154,13 @@ impl LocalAssistant {
         }
     }
 
+    pub fn load_new_model(&mut self, path: PathBuf) -> bool {
+        self.embedded = None;
+        self.model_path = Some(path);
+        self.load_attempted = false;
+        self.ensure_loaded()
+    }
+
     pub fn engine_badge(&self) -> String {
         if let Some(llm) = &self.embedded {
             format!("Qwen3.5-0.8B • {}", llm.backend_name)
@@ -1297,6 +1304,11 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
     } else {
         format!("{} → {}", res.origin, res.destination)
     };
+    let warn_prefix = res
+        .warning
+        .as_deref()
+        .map(|w| format!("{w}\n"))
+        .unwrap_or_default();
     if indonesian {
         let hint = if res.options.len() > 1 {
             format!(" Pilih Opt 1–{} di bawah untuk ganti jalur di peta.", res.options.len())
@@ -1304,7 +1316,8 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
             String::new()
         };
         format!(
-            "Rute {}{}: naik {} (est. ~{} menit, Rp {}, {}x transit).{}",
+            "{}Rute {}{}: naik {} (est. ~{} menit, Rp {}, {}x transit).{}",
+            warn_prefix,
             route_title,
             tag_str,
             chain.join(" → "),
@@ -1320,7 +1333,8 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
             String::new()
         };
         format!(
-            "Route {}{}: take {} (~{} min, Rp {}, {}x transfer).{}",
+            "{}Route {}{}: take {} (~{} min, Rp {}, {}x transfer).{}",
+            warn_prefix,
             route_title,
             tag_str,
             chain.join(" → "),

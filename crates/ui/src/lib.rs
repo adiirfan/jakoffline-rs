@@ -17,8 +17,10 @@ use guidance::{
 };
 use updater::{
     format_age, interval_label, is_update_due, load_prefs, save_prefs, spawn_db_update_check,
-    DbUpdateEvent, DbUpdatePrefs, INTERVAL_OPTIONS,
+    spawn_model_download, DbUpdateEvent, DbUpdatePrefs, ModelDownloadEvent, INTERVAL_OPTIONS,
+    MODEL_FILENAME,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::glass::Live;
 use holo_glass_draw::{Rect, Rgba};
@@ -75,6 +77,8 @@ pub enum Action {
     CloseDbModal,
     CheckDbUpdateNow,
     SetDbInterval(u32),
+    StartModelDownload,
+    CancelModelDownload,
 }
 
 struct HitBox {
@@ -112,6 +116,7 @@ enum AiReq {
     SetGpsOrigin(String),
     RestoreRoute(RouteResponse),
     ReloadDb(PathBuf),
+    LoadModel(PathBuf),
     ClearChat,
 }
 
@@ -298,6 +303,14 @@ pub struct JakApp {
     db_last_auto_poll: Instant,
     db_tx: Sender<DbUpdateEvent>,
     db_rx: Receiver<DbUpdateEvent>,
+    model_download_dir: Option<PathBuf>,
+    model_downloading: bool,
+    model_dl_bytes: u64,
+    model_dl_total: u64,
+    model_dl_status: String,
+    model_dl_cancel: Arc<AtomicBool>,
+    model_tx: Sender<ModelDownloadEvent>,
+    model_rx: Receiver<ModelDownloadEvent>,
     saved_trip: Option<SavedTripGuidance>,
     speech_queue: VecDeque<(String, bool)>,
 
@@ -513,6 +526,11 @@ impl JakApp {
                                     ai_router = r;
                                 }
                             }
+                            AiReq::LoadModel(new_model) => {
+                                let _ = ai_resp_tx.send(AiResp::EngineStatus("Qwen3.5-0.8B • Loading".to_string()));
+                                assistant.load_new_model(new_model);
+                                let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
+                            }
                             AiReq::SetGpsOrigin(stop_name) => {
                                 assistant.set_gps_origin(stop_name);
                             }
@@ -578,6 +596,7 @@ impl JakApp {
 
         let welcome = Self::welcome_message();
         let (db_tx, db_rx) = mpsc::channel::<DbUpdateEvent>();
+        let (model_tx, model_rx) = mpsc::channel::<ModelDownloadEvent>();
         let mut init_prefs = DbUpdatePrefs::default();
         if !router.built_at.is_empty() {
             init_prefs.installed_built_at = router.built_at.clone();
@@ -605,6 +624,14 @@ impl JakApp {
             db_last_auto_poll: Instant::now(),
             db_tx,
             db_rx,
+            model_download_dir: None,
+            model_downloading: false,
+            model_dl_bytes: 0,
+            model_dl_total: 0,
+            model_dl_status: if has_gguf { "Installed (505 MB)".to_string() } else { "Not installed (505 MB)".to_string() },
+            model_dl_cancel: Arc::new(AtomicBool::new(false)),
+            model_tx,
+            model_rx,
             saved_trip: None,
             speech_queue: VecDeque::new(),
             nav_mode: false,
@@ -808,6 +835,9 @@ impl JakApp {
         if self.drain_db_events() {
             changed = true;
         }
+        if self.drain_model_events() {
+            changed = true;
+        }
         if !self.db_checking
             && self.storage_dir.is_some()
             && self.db_last_auto_poll.elapsed() >= Duration::from_secs(60)
@@ -872,6 +902,76 @@ impl JakApp {
         }
         if self.drain_db_events() {
             changed = true;
+        }
+        if self.drain_model_events() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn set_model_download_dir(&mut self, dir: PathBuf) {
+        let installed = dir.join(MODEL_FILENAME).is_file();
+        self.model_download_dir = Some(dir);
+        if !self.model_downloading {
+            self.model_dl_status = if installed {
+                "Installed (505 MB)".to_string()
+            } else {
+                "Not installed (505 MB)".to_string()
+            };
+        }
+    }
+
+    fn start_model_download(&mut self) {
+        if self.model_downloading {
+            return;
+        }
+        let Some(dir) = self.model_download_dir.clone() else {
+            return;
+        };
+        self.model_downloading = true;
+        self.model_dl_bytes = 0;
+        self.model_dl_total = updater::MODEL_EXPECTED_BYTES;
+        self.model_dl_status = "Connecting to download AI model…".to_string();
+        self.model_dl_cancel = Arc::new(AtomicBool::new(false));
+        spawn_model_download(dir, self.model_tx.clone(), self.model_dl_cancel.clone());
+    }
+
+    fn cancel_model_download(&mut self) {
+        if self.model_downloading {
+            self.model_dl_cancel.store(true, Ordering::Relaxed);
+            self.model_dl_status = "Cancelling download…".to_string();
+        }
+    }
+
+    fn drain_model_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.model_rx.try_recv() {
+            changed = true;
+            match ev {
+                ModelDownloadEvent::Progress { downloaded, total } => {
+                    self.model_dl_bytes = downloaded;
+                    self.model_dl_total = total.max(1);
+                    let pct = ((downloaded as f64 / self.model_dl_total as f64) * 100.0).clamp(0.0, 100.0);
+                    let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                    let tot_mb = self.model_dl_total as f64 / (1024.0 * 1024.0);
+                    self.model_dl_status = format!("Downloading {pct:.0}% ({dl_mb:.0} / {tot_mb:.0} MB)…");
+                }
+                ModelDownloadEvent::Finished(path) => {
+                    self.model_downloading = false;
+                    self.model_dl_bytes = self.model_dl_total;
+                    self.model_dl_status = "Downloaded! Loading Qwen3.5-0.8B…".to_string();
+                    self.ai_badge = "Qwen3.5-0.8B • Loading".to_string();
+                    let _ = self.ai_tx.send(AiReq::LoadModel(path));
+                }
+                ModelDownloadEvent::Cancelled => {
+                    self.model_downloading = false;
+                    self.model_dl_status = "Download cancelled".to_string();
+                }
+                ModelDownloadEvent::Failed(msg) => {
+                    self.model_downloading = false;
+                    self.model_dl_status = msg;
+                }
+            }
         }
         changed
     }
@@ -940,7 +1040,7 @@ impl JakApp {
     }
 
     pub fn is_ai_busy(&self) -> bool {
-        self.ai_thinking || self.ai_badge.contains("Loading") || self.db_checking
+        self.ai_thinking || self.ai_badge.contains("Loading") || self.db_checking || self.model_downloading
     }
 
     pub fn needs_fast_redraw(&self) -> bool {
@@ -1803,6 +1903,13 @@ impl JakApp {
                     self.trigger_db_update(true);
                 }
             }
+            Action::StartModelDownload => {
+                self.db_modal_open = true;
+                self.start_model_download();
+            }
+            Action::CancelModelDownload => {
+                self.cancel_model_download();
+            }
         }
     }
 
@@ -2446,9 +2553,10 @@ impl JakApp {
             ui_batch.rect(Rect::new(0.0, 0.0, sw, sh), Rgba::hex(0x000000).with_alpha(if dark { 0.68 } else { 0.42 }), 0.0);
 
             let mw = (sw - 28.0 * dp).min(380.0 * dp);
-            let mh = 264.0 * dp;
+            let show_ai_sec = self.model_download_dir.is_some();
+            let mh = if show_ai_sec { 386.0 * dp } else { 264.0 * dp };
             let mx = (sw - mw) * 0.5;
-            let my = (self.safe_top + 62.0 * dp).min((sh - mh - 90.0 * dp).max(self.safe_top + 16.0 * dp));
+            let my = (self.safe_top + 48.0 * dp).min((sh - mh - 80.0 * dp).max(self.safe_top + 12.0 * dp));
             let mr = Rect::new(mx, my, mw, mh);
 
             ui_batch.rect(mr, pal.surface, 16.0 * dp);
@@ -2532,6 +2640,69 @@ impl JakApp {
                 pal.muted,
                 Weight::Regular,
             );
+
+            // Optional On-Device AI Model Downloader section (Android)
+            if show_ai_sec {
+                let sep_y = my + 260.0 * dp;
+                ui_batch.line(mx + pad_m, sep_y, mx + mw - pad_m, sep_y, 1.0 * dp, pal.border);
+                renderer.text(gl, &mut ui_batch, "On-Device AI Model (Qwen3.5-0.8B v4)", mx + pad_m, sep_y + 20.0 * dp, 12.2 * dp, in_w, pal.text, Weight::Bold);
+
+                // AI status + progress bar
+                let ast_r = Rect::new(mx + pad_m, sep_y + 28.0 * dp, in_w, 28.0 * dp);
+                let ai_loaded = self.ai_badge.starts_with("Qwen3.5");
+                let (ast_bg, ast_fg) = if self.model_downloading {
+                    (pal.amber_bg, pal.amber_text)
+                } else if ai_loaded {
+                    (pal.green_bg, pal.green_text)
+                } else {
+                    (pal.surface_2, pal.muted)
+                };
+                ui_batch.rect(ast_r, ast_bg, 8.0 * dp);
+                if self.model_downloading && self.model_dl_total > 0 {
+                    let frac = (self.model_dl_bytes as f32 / self.model_dl_total as f32).clamp(0.0, 1.0);
+                    if frac > 0.01 {
+                        let fill_r = Rect::new(ast_r.x, ast_r.y, ast_r.w * frac, ast_r.h);
+                        ui_batch.rect(fill_r, Rgba::hex(0xF59E0B).with_alpha(0.28), 8.0 * dp);
+                    }
+                }
+                let status_line = if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Downloaded") {
+                    format!("Active: {}", self.ai_badge)
+                } else if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Not installed") {
+                    format!("Active: {}", self.ai_badge)
+                } else {
+                    self.model_dl_status.clone()
+                };
+                renderer.text(gl, &mut ui_batch, &status_line, ast_r.x + 10.0 * dp, ast_r.y + 18.2 * dp, 10.2 * dp, in_w - 20.0 * dp, ast_fg, Weight::Bold);
+
+                // Download / Cancel button
+                let mdl_r = Rect::new(mx + pad_m, sep_y + 64.0 * dp, in_w, 38.0 * dp);
+                let (mdl_bg, mdl_fg, mdl_lbl, mdl_act) = if self.model_downloading {
+                    (Rgba::hex(0xDC2626), Rgba::hex(0xFFFFFF), "Cancel AI Download", Action::CancelModelDownload)
+                } else if ai_loaded {
+                    (pal.surface_2, pal.text, "Re-download AI Model (505 MB)", Action::StartModelDownload)
+                } else {
+                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (505 MB)", Action::StartModelDownload)
+                };
+                ui_batch.rect(mdl_r, mdl_bg, 11.0 * dp);
+                if !self.model_downloading && ai_loaded {
+                    ui_batch.outline(mdl_r, pal.border, 11.0 * dp, 1.0 * dp);
+                }
+                let mtw = renderer.measure(mdl_lbl, 11.8 * dp, in_w - 16.0 * dp, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, mdl_lbl, mdl_r.x + (in_w - mtw) * 0.5, mdl_r.y + 23.2 * dp, 11.8 * dp, in_w - 16.0 * dp, mdl_fg, Weight::Bold);
+                self.hits.push(HitBox { rect: mdl_r, action: mdl_act });
+
+                renderer.text(
+                    gl,
+                    &mut ui_batch,
+                    "100% offline after download • Auto-loads with 8K NEON + Medusa",
+                    mx + pad_m,
+                    sep_y + 116.0 * dp,
+                    9.3 * dp,
+                    in_w,
+                    pal.muted,
+                    Weight::Regular,
+                );
+            }
         }
 
         renderer.draw_layer(gl, &ui_batch, (screen.0 as i32, screen.1 as i32), false);
@@ -3142,13 +3313,20 @@ impl JakApp {
                             if let Some(opt) = res.options.get(self.selected_opt) {
                                 let tx0 = card_r.x + 11.0 * dp;
                                 if let Some(ws) = &opt.walk_start {
-                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, Rgba::hex(0x10B981));
-                                    let txt = if ws.walk_m > 1200 {
+                                    let is_amari = ws.label.contains("AMARI");
+                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0x10B981) });
+                                    let txt = if is_amari {
+                                        if ws.walk_m > 1200 {
+                                            format!("Nearest AMARI stop: {} ({:.1} km — ojek/walk)", ws.stop_name, ws.walk_m as f64 / 1000.0)
+                                        } else {
+                                            format!("Nearest AMARI stop: {} ({} m)", ws.stop_name, ws.walk_m)
+                                        }
+                                    } else if ws.walk_m > 1200 {
                                         format!("Last-mile {:.1} km (ojek/angkot) to {} [{}]", ws.walk_m as f64 / 1000.0, ws.stop_name, ws.stop_type)
                                     } else {
                                         format!("Walk {} m ({} min) to {} [{}]", ws.walk_m, ws.walk_min, ws.stop_name, ws.stop_type)
                                     };
-                                    renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, pal.muted, Weight::Regular);
+                                    renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, if is_amari { pal.amber_text } else { pal.muted }, if is_amari { Weight::Bold } else { Weight::Regular });
                                     iy += 21.0 * dp;
                                 }
                                 for (li, leg) in opt.legs.iter().enumerate() {
@@ -3201,13 +3379,20 @@ impl JakApp {
                                     }
                                 }
                                 if let Some(we) = &opt.walk_end {
-                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, Rgba::hex(0xEF4444));
-                                    let txt = if we.walk_m > 1200 {
+                                    let is_amari = we.label.contains("AMARI");
+                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0xEF4444) });
+                                    let txt = if is_amari {
+                                        if we.walk_m > 1200 {
+                                            format!("Nearest AMARI stop: {} ({:.1} km to {})", we.stop_name, we.walk_m as f64 / 1000.0, res.destination)
+                                        } else {
+                                            format!("Nearest AMARI stop: {} ({} m to {})", we.stop_name, we.walk_m, res.destination)
+                                        }
+                                    } else if we.walk_m > 1200 {
                                         format!("Last-mile {:.1} km (ojek/angkot) to {}", we.walk_m as f64 / 1000.0, res.destination)
                                     } else {
                                         format!("Walk {} m ({} min) to {}", we.walk_m, we.walk_min, res.destination)
                                     };
-                                    renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, pal.text, Weight::Regular);
+                                    renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, if is_amari { pal.amber_text } else { pal.text }, if is_amari { Weight::Bold } else { Weight::Regular });
                                     iy += 21.0 * dp;
                                 }
                                 if let Some(note) = &opt.fare_note {
@@ -3302,13 +3487,38 @@ impl JakApp {
         let hy = panel_rect.y + 12.0 * dp;
         renderer.text(gl, &mut ui_batch, "JakOffline", panel_rect.x + pad, hy + 15.0 * dp, 17.5 * dp, inner_w, pal.text, Weight::Bold);
 
-        let badge_txt = if self.ai_thinking { "Qwen3.5-0.8B • Thinking…" } else { self.ai_badge.as_str() };
+        let show_dl_badge = self.model_download_dir.is_some()
+            && !self.model_downloading
+            && self.ai_badge == "Offline Router";
+        let badge_owned: String;
+        let badge_txt = if self.model_downloading {
+            let pct = ((self.model_dl_bytes as f64 / self.model_dl_total.max(1) as f64) * 100.0).clamp(0.0, 100.0);
+            badge_owned = format!("↓ AI {pct:.0}%");
+            badge_owned.as_str()
+        } else if show_dl_badge {
+            "↓ Download AI"
+        } else if self.ai_thinking {
+            "Qwen3.5-0.8B • Thinking…"
+        } else {
+            self.ai_badge.as_str()
+        };
         let badge_w = (renderer.measure(badge_txt, 9.8 * dp, 172.0 * dp, Weight::Bold) + 16.0 * dp).clamp(108.0 * dp, 176.0 * dp);
         let tag_r = Rect::new(panel_rect.x + panel_rect.w - pad - badge_w, hy, badge_w, 21.0 * dp);
-        let (tag_bg, tag_fg) = if self.ai_thinking { (pal.amber_bg, pal.amber_text) } else { (pal.green_bg, pal.green_text) };
+        let (tag_bg, tag_fg) = if self.model_downloading || self.ai_thinking {
+            (pal.amber_bg, pal.amber_text)
+        } else if show_dl_badge {
+            (Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF))
+        } else {
+            (pal.green_bg, pal.green_text)
+        };
         ui_batch.rect(tag_r, tag_bg, 10.5 * dp);
         let tw = renderer.measure(badge_txt, 9.8 * dp, badge_w - 8.0 * dp, Weight::Bold);
         renderer.text(gl, &mut ui_batch, badge_txt, tag_r.x + (tag_r.w - tw) * 0.5, tag_r.y + 14.2 * dp, 9.8 * dp, badge_w - 8.0 * dp, tag_fg, Weight::Bold);
+        if show_dl_badge {
+            self.hits.push(HitBox { rect: tag_r, action: Action::StartModelDownload });
+        } else if self.model_download_dir.is_some() {
+            self.hits.push(HitBox { rect: tag_r, action: Action::ToggleDbModal });
+        }
 
         // Compact "Clear" button right beside the model badge whenever there is chat history or a route
         if !self.ai_thinking && (self.chat.len() > 1 || self.current_route.is_some()) {
@@ -3396,9 +3606,10 @@ impl JakApp {
             ui_batch.rect(Rect::new(0.0, 0.0, sw, sh), Rgba::hex(0x000000).with_alpha(if dark { 0.68 } else { 0.42 }), 0.0);
 
             let mw = (sw - 28.0 * dp).min(380.0 * dp);
-            let mh = 264.0 * dp;
+            let show_ai_sec = self.model_download_dir.is_some();
+            let mh = if show_ai_sec { 386.0 * dp } else { 264.0 * dp };
             let mx = (sw - mw) * 0.5;
-            let my = (self.safe_top + 62.0 * dp).min((sh - mh - 90.0 * dp).max(self.safe_top + 16.0 * dp));
+            let my = (self.safe_top + 48.0 * dp).min((sh - mh - 80.0 * dp).max(self.safe_top + 12.0 * dp));
             let mr = Rect::new(mx, my, mw, mh);
 
             ui_batch.rect(mr, pal.surface, 16.0 * dp);
@@ -3482,6 +3693,69 @@ impl JakApp {
                 pal.muted,
                 Weight::Regular,
             );
+
+            // Optional On-Device AI Model Downloader section (Android)
+            if show_ai_sec {
+                let sep_y = my + 260.0 * dp;
+                ui_batch.line(mx + pad_m, sep_y, mx + mw - pad_m, sep_y, 1.0 * dp, pal.border);
+                renderer.text(gl, &mut ui_batch, "On-Device AI Model (Qwen3.5-0.8B v4)", mx + pad_m, sep_y + 20.0 * dp, 12.2 * dp, in_w, pal.text, Weight::Bold);
+
+                // AI status + progress bar
+                let ast_r = Rect::new(mx + pad_m, sep_y + 28.0 * dp, in_w, 28.0 * dp);
+                let ai_loaded = self.ai_badge.starts_with("Qwen3.5");
+                let (ast_bg, ast_fg) = if self.model_downloading {
+                    (pal.amber_bg, pal.amber_text)
+                } else if ai_loaded {
+                    (pal.green_bg, pal.green_text)
+                } else {
+                    (pal.surface_2, pal.muted)
+                };
+                ui_batch.rect(ast_r, ast_bg, 8.0 * dp);
+                if self.model_downloading && self.model_dl_total > 0 {
+                    let frac = (self.model_dl_bytes as f32 / self.model_dl_total as f32).clamp(0.0, 1.0);
+                    if frac > 0.01 {
+                        let fill_r = Rect::new(ast_r.x, ast_r.y, ast_r.w * frac, ast_r.h);
+                        ui_batch.rect(fill_r, Rgba::hex(0xF59E0B).with_alpha(0.28), 8.0 * dp);
+                    }
+                }
+                let status_line = if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Downloaded") {
+                    format!("Active: {}", self.ai_badge)
+                } else if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Not installed") {
+                    format!("Active: {}", self.ai_badge)
+                } else {
+                    self.model_dl_status.clone()
+                };
+                renderer.text(gl, &mut ui_batch, &status_line, ast_r.x + 10.0 * dp, ast_r.y + 18.2 * dp, 10.2 * dp, in_w - 20.0 * dp, ast_fg, Weight::Bold);
+
+                // Download / Cancel button
+                let mdl_r = Rect::new(mx + pad_m, sep_y + 64.0 * dp, in_w, 38.0 * dp);
+                let (mdl_bg, mdl_fg, mdl_lbl, mdl_act) = if self.model_downloading {
+                    (Rgba::hex(0xDC2626), Rgba::hex(0xFFFFFF), "Cancel AI Download", Action::CancelModelDownload)
+                } else if ai_loaded {
+                    (pal.surface_2, pal.text, "Re-download AI Model (505 MB)", Action::StartModelDownload)
+                } else {
+                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (505 MB)", Action::StartModelDownload)
+                };
+                ui_batch.rect(mdl_r, mdl_bg, 11.0 * dp);
+                if !self.model_downloading && ai_loaded {
+                    ui_batch.outline(mdl_r, pal.border, 11.0 * dp, 1.0 * dp);
+                }
+                let mtw = renderer.measure(mdl_lbl, 11.8 * dp, in_w - 16.0 * dp, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, mdl_lbl, mdl_r.x + (in_w - mtw) * 0.5, mdl_r.y + 23.2 * dp, 11.8 * dp, in_w - 16.0 * dp, mdl_fg, Weight::Bold);
+                self.hits.push(HitBox { rect: mdl_r, action: mdl_act });
+
+                renderer.text(
+                    gl,
+                    &mut ui_batch,
+                    "100% offline after download • Auto-loads with 8K NEON + Medusa",
+                    mx + pad_m,
+                    sep_y + 116.0 * dp,
+                    9.3 * dp,
+                    in_w,
+                    pal.muted,
+                    Weight::Regular,
+                );
+            }
         }
 
         renderer.draw_layer(gl, &ui_batch, (screen.0 as i32, screen.1 as i32), false);
