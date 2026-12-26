@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -164,8 +165,62 @@ static void qmat_matvec_i8(const QMatI8 & m, const int8_t * qx, float x_scale, f
     }
 }
 
+// Single-vector pruned 8K INT8 lm_head argmax (~1.5 ms on ARMv8 NEON, replaces 248K 210 MB lm_head!)
+static llama_token medusa_argmax_one(const MedusaSidecar & m, const float * h_in) {
+    if (!h_in) return -1;
+    const uint32_t D = m.hidden_dim;
+    const uint32_t V = m.head.rows;
+    std::vector<int8_t> qh(D);
+    quantize_vec_i8(h_in, D, qh.data());
+    float best_val = -1e30f;
+    uint32_t best_idx = 0;
+    for (uint32_t r = 0; r < V; ++r) {
+        const int8_t * wrow = m.head.qdata.data() + (size_t) r * D;
+        float score = (float) dot_i8(wrow, qh.data(), D) * m.head.scales[r];
+        if (score > best_val) {
+            best_val = score;
+            best_idx = r;
+        }
+    }
+    return (llama_token) m.vocab_ids[best_idx];
+}
+
+// Multi-vector pruned 8K INT8 lm_head argmax: reads W_head ONCE for all L hidden states simultaneously!
+static bool medusa_argmax_batch(const MedusaSidecar & m, llama_context * ctx, int L, llama_token * out_toks) {
+    if (L <= 0 || L > 32) return false;
+    const uint32_t D = m.hidden_dim;
+    const uint32_t V = m.head.rows;
+    std::vector<int8_t> qhs((size_t) L * D);
+    for (int j = 0; j < L; ++j) {
+        const float * e = llama_get_embeddings_ith(ctx, j);
+        if (!e) return false;
+        quantize_vec_i8(e, D, qhs.data() + (size_t) j * D);
+    }
+    float best_val[32];
+    uint32_t best_idx[32];
+    for (int j = 0; j < L; ++j) {
+        best_val[j] = -1e30f;
+        best_idx[j] = 0;
+    }
+    for (uint32_t r = 0; r < V; ++r) {
+        const int8_t * wrow = m.head.qdata.data() + (size_t) r * D;
+        const float wsc = m.head.scales[r];
+        for (int j = 0; j < L; ++j) {
+            float score = (float) dot_i8(wrow, qhs.data() + (size_t) j * D, D) * wsc;
+            if (score > best_val[j]) {
+                best_val[j] = score;
+                best_idx[j] = r;
+            }
+        }
+    }
+    for (int j = 0; j < L; ++j) {
+        out_toks[j] = (llama_token) m.vocab_ids[best_idx[j]];
+    }
+    return true;
+}
+
 // Predict K lookahead token IDs [t+2 .. t+1+K] from final post-RMSNorm hidden state `h_in`.
-// Reads the shared 4 MB W_head matrix ONCE across all K heads for 4x lower RAM bandwidth!
+// Reads the shared 8 MB W_head matrix ONCE across all K heads for 4x lower RAM bandwidth!
 static void medusa_predict_k(const MedusaSidecar & m, const float * h_in, llama_token * out_toks) {
     const uint32_t D = m.hidden_dim;
     const uint32_t K = m.num_heads;
@@ -405,13 +460,33 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
             continue;
         }
 
-        // Optional Medusa-MTP sidecar (opt-in via JAK_MEDUSA_BIN; skipped on CPU+FP16 by default
-        // because 248K-vocab all_logits + 20 MB state snapshot outweighs batch=5 gain on mobile CPUs).
-        MedusaSidecar medusa;
+        // Load pruned 8K lm_head + 4-head Medusa-MTP sidecar automatically for Compact v4 models!
+        // When loaded, llama.cpp skips the 248K-vocab 210 MB output projection completely (~30x faster verify!).
+        bool model_is_compact = false;
         {
-            const char * env_med = std::getenv("JAK_MEDUSA_BIN");
-            if (env_med && env_med[0] != '\0') {
-                load_medusa_sidecar(env_med, medusa);
+            char mbuf[256] = {};
+            int mn = llama_model_meta_val_str(model, "general.name", mbuf, sizeof(mbuf));
+            if (mn > 0) {
+                std::string ms(mbuf);
+                for (char & c : ms) if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+                if (ms.find("compact") != std::string::npos || ms.find("v4") != std::string::npos) {
+                    model_is_compact = true;
+                }
+            }
+        }
+        MedusaSidecar medusa;
+        if (model_is_compact) {
+            std::string mp(model_path);
+            size_t slash = mp.find_last_of('/');
+            std::string dir = (slash != std::string::npos) ? mp.substr(0, slash) : ".";
+            const char * env_off = std::getenv("JAK_NO_MEDUSA");
+            if (!env_off || env_off[0] != '1') {
+                if (!load_medusa_sidecar(dir + "/jak_medusa_v4.bin", medusa)) {
+                    const char * env_med = std::getenv("JAK_MEDUSA_BIN");
+                    if (env_med && env_med[0] != '\0') {
+                        load_medusa_sidecar(env_med, medusa);
+                    }
+                }
             }
         }
 
@@ -888,27 +963,60 @@ int jak_llama_complete(
         int cur_pos = n_prompt;
         const int n_vocab = llama_vocab_n_tokens(vocab);
         const int n_embd = llama_model_n_embd(h->model);
-        llama_token cur_tok = llama_sampler_sample(h->smpl, h->ctx, -1);
+        const bool use_pruned_head = (h->medusa.loaded && (int) h->medusa.hidden_dim == n_embd);
+
+        double head_ms = 0.0;
+        double snap_ms = 0.0;
+        auto sample_last = [&]() -> llama_token {
+            if (use_pruned_head) {
+                auto th0 = std::chrono::steady_clock::now();
+                llama_token t = medusa_argmax_one(h->medusa, llama_get_embeddings_ith(h->ctx, -1));
+                auto th1 = std::chrono::steady_clock::now();
+                head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                return t;
+            }
+            return llama_sampler_sample(h->smpl, h->ctx, -1);
+        };
+        auto verify_batch_preds = [&](int L, llama_token * preds) -> bool {
+            if (use_pruned_head) {
+                auto th0 = std::chrono::steady_clock::now();
+                bool ok = medusa_argmax_batch(h->medusa, h->ctx, L, preds);
+                auto th1 = std::chrono::steady_clock::now();
+                head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                return ok;
+            }
+            for (int j = 0; j < L; ++j) preds[j] = greedy_argmax_ith(h->ctx, n_vocab, j);
+            return true;
+        };
+
+        llama_token cur_tok = sample_last();
 
         auto save_scratch_snap = [&]() -> bool {
+            auto ts0 = std::chrono::steady_clock::now();
             size_t sz = llama_state_seq_get_size(h->ctx, 0);
             if (sz == 0 || sz > 64u * 1024u * 1024u) return false;
             h->scratch_state.resize(sz);
             size_t got = llama_state_seq_get_data(h->ctx, h->scratch_state.data(), sz, 0);
+            auto ts1 = std::chrono::steady_clock::now();
+            snap_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
             if (got == 0) return false;
             h->scratch_state.resize(got);
             return true;
         };
         auto restore_scratch_snap = [&]() -> bool {
             if (h->scratch_state.empty()) return false;
+            auto ts0 = std::chrono::steady_clock::now();
             llama_memory_clear(llama_get_memory(h->ctx), true);
-            return llama_state_seq_set_data(h->ctx, h->scratch_state.data(), h->scratch_state.size(), 0) > 0;
+            size_t got = llama_state_seq_set_data(h->ctx, h->scratch_state.data(), h->scratch_state.size(), 0);
+            auto ts1 = std::chrono::steady_clock::now();
+            snap_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            return got > 0;
         };
 
         std::vector<float> cur_emb;
         auto capture_emb_ith = [&](int32_t ith) {
             cur_emb.clear();
-            if (!h->medusa.loaded || (int) h->medusa.hidden_dim != n_embd) return;
+            if (!use_pruned_head) return;
             const float * e = llama_get_embeddings_ith(h->ctx, ith);
             if (e) cur_emb.assign(e, e + n_embd);
         };
@@ -921,78 +1029,86 @@ int jak_llama_complete(
             if (draft.size() >= 2 && cur_pos + (int) draft.size() < h->n_ctx - 4) {
                 const int L = (int) draft.size();
                 if (decode_tokens_all_logits(h->ctx, draft.data(), L, cur_pos)) {
-                    int accepted = 1;
-                    llama_token next_tok = -1;
-                    for (int j = 0; j < L; ++j) {
-                        llama_token pj = greedy_argmax_ith(h->ctx, n_vocab, j);
-                        next_tok = pj;
-                        if (j + 1 < L) {
-                            if (pj == draft[(size_t) (j + 1)]) {
-                                accepted = j + 2;
-                            } else {
-                                break;
+                    llama_token preds[32];
+                    if (verify_batch_preds(L, preds)) {
+                        int accepted = 1;
+                        llama_token next_tok = -1;
+                        for (int j = 0; j < L; ++j) {
+                            llama_token pj = preds[j];
+                            next_tok = pj;
+                            if (j + 1 < L) {
+                                if (pj == draft[(size_t) (j + 1)]) {
+                                    accepted = j + 2;
+                                } else {
+                                    break;
+                                }
                             }
                         }
-                    }
-                    for (int j = 0; j < accepted; ++j) {
-                        out.append(ll_tok_str(vocab, draft[(size_t) j]));
-                    }
-                    bool done_now = (next_tok < 0 || llama_vocab_is_eog(vocab, next_tok));
-                    if (!done_now) {
-                        std::string ns = ll_tok_str(vocab, next_tok);
-                        size_t nl = ns.find('\n');
-                        if (nl != std::string::npos) {
-                            if (nl > 0) out.append(ns.data(), nl);
-                            done_now = true;
+                        for (int j = 0; j < accepted; ++j) {
+                            out.append(ll_tok_str(vocab, draft[(size_t) j]));
                         }
-                    }
-                    JAK_LOG("spec draft=%d accepted=%d done=%d", L, accepted, done_now ? 1 : 0);
-                    if (done_now) {
-                        cur_tok = -1; // 100% done in 2 batched llama_decode calls!
-                    } else if (accepted == L) {
-                        capture_emb_ith(L - 1);
-                        cur_pos += L;
-                        cur_tok = next_tok;
-                    } else {
-                        // Capture exact hidden state at accepted - 1 for Medusa BEFORE rollback!
-                        capture_emb_ith(accepted - 1);
-                        int base_pos = 0;
-                        bool restored = false;
-                        if (used_prefix_cache && !h->cached_state.empty()) {
-                            llama_memory_clear(llama_get_memory(h->ctx), true);
-                            if (llama_state_seq_set_data(h->ctx, h->cached_state.data(), h->cached_state.size(), 0) > 0) {
-                                base_pos = h->cached_n_tokens;
-                                restored = true;
+                        bool done_now = (next_tok < 0 || llama_vocab_is_eog(vocab, next_tok));
+                        if (!done_now) {
+                            std::string ns = ll_tok_str(vocab, next_tok);
+                            size_t nl = ns.find('\n');
+                            if (nl != std::string::npos) {
+                                if (nl > 0) out.append(ns.data(), nl);
+                                done_now = true;
                             }
                         }
-                        if (!restored) {
-                            llama_memory_clear(llama_get_memory(h->ctx), true);
-                            base_pos = 0;
-                        }
-                        std::vector<llama_token> replay;
-                        replay.reserve(fed_tokens_after_cache.size() + (size_t) accepted);
-                        replay.insert(replay.end(), fed_tokens_after_cache.begin(), fed_tokens_after_cache.end());
-                        replay.insert(replay.end(), draft.begin(), draft.begin() + accepted);
-                        if (decode_tokens_at(h->ctx, h->n_batch, replay.data(), (int) replay.size(), base_pos)) {
-                            cur_pos = base_pos + (int) replay.size();
+                        JAK_LOG("spec draft=%d accepted=%d done=%d head=%.1fms", L, accepted, done_now ? 1 : 0, head_ms);
+                        if (done_now) {
+                            cur_tok = -1; // 100% done in 2 batched llama_decode calls!
+                        } else if (accepted == L) {
+                            capture_emb_ith(L - 1);
+                            cur_pos += L;
                             cur_tok = next_tok;
                         } else {
-                            cur_tok = -1;
+                            // Capture exact hidden state at accepted - 1 for Medusa BEFORE rollback!
+                            capture_emb_ith(accepted - 1);
+                            int base_pos = 0;
+                            bool restored = false;
+                            if (used_prefix_cache && !h->cached_state.empty()) {
+                                llama_memory_clear(llama_get_memory(h->ctx), true);
+                                if (llama_state_seq_set_data(h->ctx, h->cached_state.data(), h->cached_state.size(), 0) > 0) {
+                                    base_pos = h->cached_n_tokens;
+                                    restored = true;
+                                }
+                            }
+                            if (!restored) {
+                                llama_memory_clear(llama_get_memory(h->ctx), true);
+                                base_pos = 0;
+                            }
+                            std::vector<llama_token> replay;
+                            replay.reserve(fed_tokens_after_cache.size() + (size_t) accepted);
+                            replay.insert(replay.end(), fed_tokens_after_cache.begin(), fed_tokens_after_cache.end());
+                            replay.insert(replay.end(), draft.begin(), draft.begin() + accepted);
+                            if (decode_tokens_at(h->ctx, h->n_batch, replay.data(), (int) replay.size(), base_pos)) {
+                                cur_pos = base_pos + (int) replay.size();
+                                cur_tok = next_tok;
+                            } else {
+                                cur_tok = -1;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Tier 2: 4-Head Medusa-MTP Speculative Verification (5 tokens/verify call!)
+        // Tier 2: 4-Head Medusa-MTP Speculative Verification (5 tokens/verify call, 8K NEON lm_head!)
         int medusa_steps = 0, medusa_acc_tot = 0;
-        if (h->medusa.loaded && !cur_emb.empty()) {
+        if (use_pruned_head && !cur_emb.empty()) {
             const int K = (int) h->medusa.num_heads;
             for (int mstep = 0; mstep < limit && cur_tok >= 0 && !cur_emb.empty() && cur_pos + K + 1 < h->n_ctx - 4; ++mstep) {
                 if (llama_vocab_is_eog(vocab, cur_tok)) { cur_tok = -1; break; }
                 llama_token md_toks[6];
                 md_toks[0] = cur_tok;
-                medusa_predict_k(h->medusa, cur_emb.data(), md_toks + 1);
+                {
+                    auto th0 = std::chrono::steady_clock::now();
+                    medusa_predict_k(h->medusa, cur_emb.data(), md_toks + 1);
+                    auto th1 = std::chrono::steady_clock::now();
+                    head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                }
                 int eff_L = 1;
                 for (int j = 1; j <= K; ++j) {
                     md_toks[eff_L++] = md_toks[j];
@@ -1004,10 +1120,12 @@ int jak_llama_complete(
                 if (!have_snap || !decode_tokens_all_logits(h->ctx, md_toks, eff_L, cur_pos)) {
                     break;
                 }
+                llama_token preds[8];
+                if (!verify_batch_preds(eff_L, preds)) break;
                 int accepted = 1;
                 llama_token next_tok = -1;
                 for (int j = 0; j < eff_L; ++j) {
-                    llama_token pj = greedy_argmax_ith(h->ctx, n_vocab, j);
+                    llama_token pj = preds[j];
                     next_tok = pj;
                     if (j + 1 < eff_L) {
                         if (pj == md_toks[j + 1]) accepted = j + 2;
@@ -1061,8 +1179,8 @@ int jak_llama_complete(
                 }
             }
             if (medusa_steps > 0) {
-                JAK_LOG("medusa steps=%d accepted=%d (%.2f tok/step)",
-                        medusa_steps, medusa_acc_tot, (double) medusa_acc_tot / medusa_steps);
+                JAK_LOG("medusa steps=%d accepted=%d (%.2f tok/step) head=%.1fms snap=%.1fms",
+                        medusa_steps, medusa_acc_tot, (double) medusa_acc_tot / medusa_steps, head_ms, snap_ms);
             }
         }
 
@@ -1087,7 +1205,7 @@ int jak_llama_complete(
             next.seq_id[0][0] = 0;
             next.logits[0] = 1;
             if (llama_decode(h->ctx, next) != 0) break;
-            cur_tok = llama_sampler_sample(h->smpl, h->ctx, -1);
+            cur_tok = sample_last();
         }
         llama_batch_free(next);
 

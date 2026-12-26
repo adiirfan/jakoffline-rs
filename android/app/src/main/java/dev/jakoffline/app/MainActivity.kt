@@ -474,15 +474,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
             0L
         }
         val hasOtaDb = File(filesDir, "db_update_prefs.json").exists()
-        for (name in listOf("tj_offline.db", "jakarta.pmtiles")) {
+        for (name in listOf("tj_offline.db", "jakarta.pmtiles", "jak_medusa_v4.bin")) {
             val out = File(filesDir, name)
-            val forceRefresh = name == "tj_offline.db" && !hasOtaDb && out.exists() && out.lastModified() < pkgUpdated
+            val forceRefresh = (name == "tj_offline.db" && !hasOtaDb && out.exists() && out.lastModified() < pkgUpdated)
+                || (name == "jak_medusa_v4.bin" && out.exists() && out.lastModified() < pkgUpdated)
             if (out.exists() && out.length() > 1024 && !forceRefresh) continue
             try {
                 assets.open(name).use { inp ->
                     out.outputStream().use { dst -> inp.copyTo(dst) }
                 }
             } catch (_: Exception) {
+            }
+        }
+        getExternalFilesDir(null)?.let { extDir ->
+            val src = File(filesDir, "jak_medusa_v4.bin")
+            val dst = File(extDir, "jak_medusa_v4.bin")
+            if (src.isFile && (!dst.isFile || dst.length() != src.length() || dst.lastModified() < src.lastModified())) {
+                try { src.copyTo(dst, overwrite = true) } catch (_: Exception) {}
             }
         }
     }
