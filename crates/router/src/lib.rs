@@ -404,6 +404,7 @@ pub struct TransitRouter {
     pub stop_trips: HashMap<String, Vec<String>>,
     pub transfers: HashMap<String, Vec<(String, i32, i32, bool)>>,
     pub pois: Vec<Poi>,
+    pub built_at: String,
 }
 
 impl TransitRouter {
@@ -585,6 +586,10 @@ impl TransitRouter {
             }
         }
 
+        let built_at: String = conn
+            .query_row("SELECT value FROM meta WHERE key = 'built_at'", [], |row| row.get(0))
+            .unwrap_or_default();
+
         Ok(TransitRouter {
             stops,
             stops_by_norm,
@@ -599,7 +604,12 @@ impl TransitRouter {
             stop_trips,
             transfers,
             pois,
+            built_at,
         })
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        (self.stops.len(), self.routes.len())
     }
 
     pub fn nearest_stops_at(&self, lat: f64, lon: f64, limit: usize) -> Vec<NearbyStop> {

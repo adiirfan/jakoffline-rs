@@ -431,9 +431,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
         } catch (_: Exception) {
             0L
         }
+        val hasOtaDb = File(filesDir, "db_update_prefs.json").exists()
         for (name in listOf("tj_offline.db", "jakarta.pmtiles")) {
             val out = File(filesDir, name)
-            val forceRefresh = name == "tj_offline.db" && out.exists() && out.lastModified() < pkgUpdated
+            val forceRefresh = name == "tj_offline.db" && !hasOtaDb && out.exists() && out.lastModified() < pkgUpdated
             if (out.exists() && out.length() > 1024 && !forceRefresh) continue
             try {
                 assets.open(name).use { inp ->

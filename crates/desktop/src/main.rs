@@ -30,6 +30,8 @@ struct CliArgs {
     north_up: bool,
     storage_dir: Option<PathBuf>,
     guide: bool,
+    db_modal: bool,
+    check_db: bool,
 }
 
 fn default_desktop_storage_dir() -> PathBuf {
@@ -63,6 +65,8 @@ fn parse_args() -> CliArgs {
         north_up: false,
         storage_dir: None,
         guide: false,
+        db_modal: false,
+        check_db: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -94,6 +98,8 @@ fn parse_args() -> CliArgs {
             "--zoom" => if let Some(v) = args.next() { if let Ok(z) = v.parse::<f64>() { out.zoom_override = Some(z); } },
             "--north-up" => out.north_up = true,
             "--guide" | "--walk" => out.guide = true,
+            "--db-modal" => out.db_modal = true,
+            "--check-db" => out.check_db = true,
             _ => {}
         }
     }
@@ -157,6 +163,15 @@ fn run_headless_shot(args: &CliArgs, shot_path: &PathBuf) -> Result<(), String> 
     }
     if let Some(z) = args.zoom_override {
         app.set_zoom(z);
+    }
+
+    if args.db_modal {
+        app.open_db_modal();
+    }
+    if args.check_db {
+        app.trigger_db_update(false);
+        app.wait_db_update(std::time::Duration::from_secs(30));
+        println!("[jak-db] {}", app.db_status());
     }
 
     // Draw frames until async tiles & glyph atlas settle completely, then read back GPU framebuffer

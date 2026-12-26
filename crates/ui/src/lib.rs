@@ -10,9 +10,14 @@
 //!   static `llama.cpp` (Metal / Vulkan / BLAS / CPU) without ever blocking 60-120 FPS rendering.
 
 mod guidance;
+mod updater;
 
 use guidance::{
     delete_trip_state, load_trip_state, save_trip_state, SavedTripGuidance,
+};
+use updater::{
+    format_age, interval_label, is_update_due, load_prefs, save_prefs, spawn_db_update_check,
+    DbUpdateEvent, DbUpdatePrefs, INTERVAL_OPTIONS,
 };
 use holo_glass_draw::batch::Batch;
 use holo_glass_draw::glass::Live;
@@ -65,6 +70,10 @@ pub enum Action {
     SelectOption(usize),
     FocusInput,
     SubmitInput,
+    ToggleDbModal,
+    CloseDbModal,
+    CheckDbUpdateNow,
+    SetDbInterval(u32),
 }
 
 struct HitBox {
@@ -101,6 +110,7 @@ enum AiReq {
     SyncFilters(RouteFilters),
     SetGpsOrigin(String),
     RestoreRoute(RouteResponse),
+    ReloadDb(PathBuf),
     ClearChat,
 }
 
@@ -279,6 +289,14 @@ pub struct JakApp {
     pub gps_live: bool,
     pub heading_deg: Option<f32>,
     storage_dir: Option<PathBuf>,
+    db_path: PathBuf,
+    db_prefs: DbUpdatePrefs,
+    db_modal_open: bool,
+    db_checking: bool,
+    db_status_msg: String,
+    db_last_auto_poll: Instant,
+    db_tx: Sender<DbUpdateEvent>,
+    db_rx: Receiver<DbUpdateEvent>,
     saved_trip: Option<SavedTripGuidance>,
     speech_queue: VecDeque<(String, bool)>,
 
@@ -480,7 +498,7 @@ impl JakApp {
             let _ = std::thread::Builder::new()
                 .name("jak-ai-worker".to_string())
                 .spawn(move || {
-                    let Ok(ai_router) = TransitRouter::open(&db_for_ai) else {
+                    let Ok(mut ai_router) = TransitRouter::open(&db_for_ai) else {
                         return;
                     };
                     let mut assistant = LocalAssistant::with_model(model_for_ai, url_for_ai);
@@ -489,6 +507,11 @@ impl JakApp {
 
                     while let Ok(req) = ai_req_rx.recv() {
                         match req {
+                            AiReq::ReloadDb(new_db) => {
+                                if let Ok(r) = TransitRouter::open(&new_db) {
+                                    ai_router = r;
+                                }
+                            }
                             AiReq::SetGpsOrigin(stop_name) => {
                                 assistant.gps_origin = Some(stop_name);
                             }
@@ -540,6 +563,11 @@ impl JakApp {
         }
 
         let welcome = Self::welcome_message();
+        let (db_tx, db_rx) = mpsc::channel::<DbUpdateEvent>();
+        let mut init_prefs = DbUpdatePrefs::default();
+        if !router.built_at.is_empty() {
+            init_prefs.installed_built_at = router.built_at.clone();
+        }
 
         Ok(Self {
             router,
@@ -555,6 +583,14 @@ impl JakApp {
             gps_live: false,
             heading_deg: None,
             storage_dir: None,
+            db_path,
+            db_prefs: init_prefs,
+            db_modal_open: false,
+            db_checking: false,
+            db_status_msg: "Ready (100% offline local DB)".to_string(),
+            db_last_auto_poll: Instant::now(),
+            db_tx,
+            db_rx,
             saved_trip: None,
             speech_queue: VecDeque::new(),
             nav_mode: false,
@@ -755,6 +791,19 @@ impl JakApp {
             changed = true;
         }
 
+        if self.drain_db_events() {
+            changed = true;
+        }
+        if !self.db_checking
+            && self.storage_dir.is_some()
+            && self.db_last_auto_poll.elapsed() >= Duration::from_secs(60)
+        {
+            self.db_last_auto_poll = Instant::now();
+            if is_update_due(&self.db_prefs) {
+                self.trigger_db_update(true);
+            }
+        }
+
         changed
     }
 
@@ -807,11 +856,77 @@ impl JakApp {
                 }
             }
         }
+        if self.drain_db_events() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn drain_db_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.db_rx.try_recv() {
+            changed = true;
+            match ev {
+                DbUpdateEvent::Status(msg) => {
+                    self.db_status_msg = msg;
+                }
+                DbUpdateEvent::UpToDate {
+                    built_at,
+                    checked_epoch,
+                    db_sha256,
+                    ..
+                } => {
+                    self.db_checking = false;
+                    self.db_prefs.last_check_epoch = checked_epoch;
+                    if !db_sha256.is_empty() {
+                        self.db_prefs.installed_db_sha256 = db_sha256;
+                    }
+                    if !built_at.is_empty() {
+                        self.db_prefs.installed_built_at = built_at;
+                    }
+                    self.persist_db_prefs();
+                    self.db_status_msg = "Database is up to date".to_string();
+                }
+                DbUpdateEvent::Updated {
+                    db_path,
+                    built_at,
+                    stops,
+                    routes,
+                    checked_epoch,
+                    db_sha256,
+                } => {
+                    self.db_checking = false;
+                    if let Ok(new_router) = TransitRouter::open(&db_path) {
+                        self.router = new_router;
+                        self.db_path = db_path.clone();
+                        let _ = self.ai_tx.send(AiReq::ReloadDb(db_path));
+                        self.db_prefs.last_check_epoch = checked_epoch;
+                        self.db_prefs.installed_db_sha256 = db_sha256;
+                        self.db_prefs.installed_built_at = built_at;
+                        self.persist_db_prefs();
+                        let (sc, rc) = self.router.stats();
+                        let s_show = if stops > 0 { stops } else { sc };
+                        let r_show = if routes > 0 { routes } else { rc };
+                        self.db_status_msg = format!("Updated live! ({s_show} stops • {r_show} routes)");
+                    } else {
+                        self.db_status_msg = "Reload failed — kept previous DB".to_string();
+                    }
+                }
+                DbUpdateEvent::Failed { message, silent } => {
+                    self.db_checking = false;
+                    if !silent || self.db_modal_open {
+                        self.db_status_msg = message;
+                    } else {
+                        self.db_status_msg = "Offline — using local DB".to_string();
+                    }
+                }
+            }
+        }
         changed
     }
 
     pub fn is_ai_busy(&self) -> bool {
-        self.ai_thinking || self.ai_badge.contains("Loading")
+        self.ai_thinking || self.ai_badge.contains("Loading") || self.db_checking
     }
 
     pub fn needs_fast_redraw(&self) -> bool {
@@ -977,6 +1092,66 @@ impl JakApp {
                 self.fit_current_route();
                 self.overlay_force_rebuild = true;
             }
+        }
+
+        // 3. Load OTA DB update preferences & hot-load any previously downloaded OTA DB
+        self.db_prefs = load_prefs(&dir);
+        let ota_db = dir.join("tj_offline.db");
+        if ota_db != self.db_path && ota_db.is_file() {
+            if let Ok(r) = TransitRouter::open(&ota_db) {
+                self.router = r;
+                self.db_path = ota_db.clone();
+                let _ = self.ai_tx.send(AiReq::ReloadDb(ota_db));
+            }
+        }
+        if self.db_prefs.installed_built_at.is_empty() && !self.router.built_at.is_empty() {
+            self.db_prefs.installed_built_at = self.router.built_at.clone();
+        }
+        self.db_last_auto_poll = Instant::now();
+        if is_update_due(&self.db_prefs) {
+            self.trigger_db_update(true);
+        }
+    }
+
+    fn persist_db_prefs(&self) {
+        if let Some(dir) = &self.storage_dir {
+            save_prefs(dir, &self.db_prefs);
+        }
+    }
+
+    pub fn open_db_modal(&mut self) {
+        self.db_modal_open = true;
+    }
+
+    pub fn db_status(&self) -> &str {
+        &self.db_status_msg
+    }
+
+    pub fn trigger_db_update(&mut self, silent: bool) {
+        if self.db_checking {
+            return;
+        }
+        let target_db = self
+            .storage_dir
+            .as_ref()
+            .map(|d| d.join("tj_offline.db"))
+            .unwrap_or_else(|| self.db_path.clone());
+        self.db_checking = true;
+        self.db_status_msg = "Checking for updates…".to_string();
+        spawn_db_update_check(
+            self.db_path.clone(),
+            target_db,
+            self.db_prefs.installed_db_sha256.clone(),
+            silent,
+            self.db_tx.clone(),
+        );
+    }
+
+    pub fn wait_db_update(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.db_checking && Instant::now() < deadline {
+            self.drain_db_events();
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 
@@ -1332,6 +1507,18 @@ impl JakApp {
         self.dragging_map = false;
         self.dragging_chat = false;
 
+        if self.db_modal_open {
+            for hb in self.hits.iter().rev() {
+                if hb.rect.contains(x, y) {
+                    let act = hb.action.clone();
+                    self.handle_action(act);
+                    return true;
+                }
+            }
+            self.db_modal_open = false;
+            return true;
+        }
+
         if self.chat_rect.contains(x, y) {
             self.dragging_chat = true;
             return true;
@@ -1569,6 +1756,22 @@ impl JakApp {
             }
             Action::SubmitInput => {
                 self.on_enter();
+            }
+            Action::ToggleDbModal => {
+                self.db_modal_open = !self.db_modal_open;
+            }
+            Action::CloseDbModal => {
+                self.db_modal_open = false;
+            }
+            Action::CheckDbUpdateNow => {
+                self.trigger_db_update(false);
+            }
+            Action::SetDbInterval(hours) => {
+                self.db_prefs.interval_hours = hours;
+                self.persist_db_prefs();
+                if hours > 0 && is_update_due(&self.db_prefs) {
+                    self.trigger_db_update(true);
+                }
             }
         }
     }
@@ -2207,6 +2410,100 @@ impl JakApp {
         renderer.text(gl, &mut ui_batch, "Done", done_r.x + (done_r.w - dtw) * 0.5, done_r.y + 22.2 * dp, 11.0 * dp, done_w - 4.0, Rgba::hex(0xFFFFFF), Weight::Bold);
         self.hits.push(HitBox { rect: done_r, action: Action::DeleteSavedTrip });
 
+        // --- 7. Optional Offline DB & Auto-Update Interval Modal ---
+        if self.db_modal_open {
+            self.hits.clear();
+            ui_batch.rect(Rect::new(0.0, 0.0, sw, sh), Rgba::hex(0x000000).with_alpha(if dark { 0.68 } else { 0.42 }), 0.0);
+
+            let mw = (sw - 28.0 * dp).min(380.0 * dp);
+            let mh = 264.0 * dp;
+            let mx = (sw - mw) * 0.5;
+            let my = (self.safe_top + 62.0 * dp).min((sh - mh - 90.0 * dp).max(self.safe_top + 16.0 * dp));
+            let mr = Rect::new(mx, my, mw, mh);
+
+            ui_batch.rect(mr, pal.surface, 16.0 * dp);
+            ui_batch.outline(mr, pal.border_strong.with_alpha(0.35), 16.0 * dp, 1.2 * dp);
+            // Swallow taps inside the modal card so backdrop taps close it cleanly
+            self.hits.push(HitBox { rect: mr, action: Action::SetDbInterval(self.db_prefs.interval_hours) });
+
+            let pad_m = 16.0 * dp;
+            let in_w = mw - pad_m * 2.0;
+
+            // Header + Close button
+            renderer.text(gl, &mut ui_batch, "Offline Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
+            let close_r = Rect::new(mx + mw - pad_m - 26.0 * dp, my + 12.0 * dp, 26.0 * dp, 26.0 * dp);
+            ui_batch.rect(close_r, pal.surface_2, 13.0 * dp);
+            ui_batch.outline(close_r, pal.border, 13.0 * dp, 1.0 * dp);
+            let xtw = renderer.measure("X", 11.0 * dp, 22.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "X", close_r.x + (close_r.w - xtw) * 0.5, close_r.y + 17.2 * dp, 11.0 * dp, 22.0 * dp, pal.text, Weight::Bold);
+            self.hits.push(HitBox { rect: close_r, action: Action::CloseDbModal });
+
+            // Local DB stats & build info
+            let (stops_n, routes_n) = self.router.stats();
+            let built = if self.db_prefs.installed_built_at.is_empty() {
+                "Bundled".to_string()
+            } else {
+                self.db_prefs.installed_built_at.replace('T', " ").replace('Z', " UTC")
+            };
+            let stats_line = format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours));
+            let built_line = format!("Built: {built}  •  Checked: {}", format_age(self.db_prefs.last_check_epoch));
+            renderer.text(gl, &mut ui_batch, &stats_line, mx + pad_m, my + 52.0 * dp, 11.2 * dp, in_w, pal.text, Weight::Regular);
+            renderer.text(gl, &mut ui_batch, &built_line, mx + pad_m, my + 70.0 * dp, 10.0 * dp, in_w, pal.muted, Weight::Regular);
+
+            // Live status pill
+            let st_r = Rect::new(mx + pad_m, my + 82.0 * dp, in_w, 30.0 * dp);
+            let (st_bg, st_fg) = if self.db_checking {
+                (pal.amber_bg, pal.amber_text)
+            } else if self.db_status_msg.contains("Updated") || self.db_status_msg.contains("up to date") {
+                (pal.green_bg, pal.green_text)
+            } else {
+                (pal.surface_2, pal.muted)
+            };
+            ui_batch.rect(st_r, st_bg, 9.0 * dp);
+            renderer.text(gl, &mut ui_batch, &self.db_status_msg, st_r.x + 10.0 * dp, st_r.y + 19.2 * dp, 10.6 * dp, in_w - 20.0 * dp, st_fg, Weight::Bold);
+
+            // Auto-update interval pills (Off, 6h, 12h, 24h, 7d)
+            renderer.text(gl, &mut ui_batch, "Auto-update interval (no app update needed):", mx + pad_m, my + 132.0 * dp, 10.6 * dp, in_w, pal.muted, Weight::Bold);
+            let gap_i = 6.0 * dp;
+            let n_int = INTERVAL_OPTIONS.len() as f32;
+            let iw = (in_w - gap_i * (n_int - 1.0)) / n_int;
+            let iy = my + 142.0 * dp;
+            let ih = 32.0 * dp;
+            for (idx_i, &(hrs, lbl)) in INTERVAL_OPTIONS.iter().enumerate() {
+                let ir = Rect::new(mx + pad_m + idx_i as f32 * (iw + gap_i), iy, iw, ih);
+                let active = self.db_prefs.interval_hours == hrs;
+                ui_batch.rect(ir, if active { pal.btn_bg } else { pal.surface_2 }, 10.0 * dp);
+                ui_batch.outline(ir, if active { pal.btn_bg } else { pal.border }, 10.0 * dp, if active { 1.4 * dp } else { 1.0 * dp });
+                let ltw = renderer.measure(lbl, 11.0 * dp, iw - 4.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, lbl, ir.x + (iw - ltw) * 0.5, ir.y + 20.5 * dp, 11.0 * dp, iw - 4.0, if active { pal.btn_text } else { pal.text }, Weight::Bold);
+                self.hits.push(HitBox { rect: ir, action: Action::SetDbInterval(hrs) });
+            }
+
+            // Primary "Check & Update Now" button
+            let upd_r = Rect::new(mx + pad_m, my + 188.0 * dp, in_w, 38.0 * dp);
+            let upd_bg = if self.db_checking { Rgba::hex(0xD97706) } else { Rgba::hex(0x2563EB) };
+            ui_batch.rect(upd_r, upd_bg, 11.0 * dp);
+            let upd_lbl = if self.db_checking { "Updating database…" } else { "Check & Update Now" };
+            let utw = renderer.measure(upd_lbl, 12.0 * dp, in_w - 16.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, upd_lbl, upd_r.x + (in_w - utw) * 0.5, upd_r.y + 23.5 * dp, 12.0 * dp, in_w - 16.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            if !self.db_checking {
+                self.hits.push(HitBox { rect: upd_r, action: Action::CheckDbUpdateNow });
+            }
+
+            // Footer note
+            renderer.text(
+                gl,
+                &mut ui_batch,
+                "GitHub Actions rebuilds GTFS every 6h • OTA ~3 MB gzipped",
+                mx + pad_m,
+                my + 246.0 * dp,
+                9.5 * dp,
+                in_w,
+                pal.muted,
+                Weight::Regular,
+            );
+        }
+
         renderer.draw_layer(gl, &ui_batch, (screen.0 as i32, screen.1 as i32), false);
     }
 
@@ -2565,6 +2862,8 @@ impl JakApp {
         if portrait {
             add_hud_pill("Fit", 42.0 * dp, Action::FitRoute);
             add_hud_pill(theme_lbl, 64.0 * dp, Action::ToggleTheme);
+            let db_lbl = if self.db_checking { "DB…" } else { "DB" };
+            add_hud_pill(db_lbl, 40.0 * dp, Action::ToggleDbModal);
 
             let bx = map_rect.x + map_rect.w - 46.0 * dp;
             let mut by = map_rect.y + map_rect.h - 42.0 * dp;
@@ -2582,6 +2881,8 @@ impl JakApp {
             add_hud_pill("-", 34.0 * dp, Action::ZoomOut);
             add_hud_pill("Fit", 46.0 * dp, Action::FitRoute);
             add_hud_pill(theme_lbl, 68.0 * dp, Action::ToggleTheme);
+            let db_lbl = if self.db_checking { "DB…" } else { "DB" };
+            add_hud_pill(db_lbl, 44.0 * dp, Action::ToggleDbModal);
         }
 
         // 5b. Persistent Saved Trip Voice Guidance Banner (Step-by-step Walk + Bus/Train + Delete when Done)
@@ -3040,6 +3341,100 @@ impl JakApp {
             renderer.text(gl, &mut ui_batch, "Send", go_r.x + (go_r.w - gw) * 0.5, go_r.y + go_r.h * 0.67, 10.6 * dp, 40.0 * dp, pal.btn_text, Weight::Bold);
             self.hits.push(HitBox { rect: inp_r, action: Action::FocusInput });
             self.hits.push(HitBox { rect: go_r, action: Action::SubmitInput });
+        }
+
+        // --- 7. Optional Offline DB & Auto-Update Interval Modal ---
+        if self.db_modal_open {
+            self.hits.clear();
+            ui_batch.rect(Rect::new(0.0, 0.0, sw, sh), Rgba::hex(0x000000).with_alpha(if dark { 0.68 } else { 0.42 }), 0.0);
+
+            let mw = (sw - 28.0 * dp).min(380.0 * dp);
+            let mh = 264.0 * dp;
+            let mx = (sw - mw) * 0.5;
+            let my = (self.safe_top + 62.0 * dp).min((sh - mh - 90.0 * dp).max(self.safe_top + 16.0 * dp));
+            let mr = Rect::new(mx, my, mw, mh);
+
+            ui_batch.rect(mr, pal.surface, 16.0 * dp);
+            ui_batch.outline(mr, pal.border_strong.with_alpha(0.35), 16.0 * dp, 1.2 * dp);
+            // Swallow taps inside the modal card so backdrop taps close it cleanly
+            self.hits.push(HitBox { rect: mr, action: Action::SetDbInterval(self.db_prefs.interval_hours) });
+
+            let pad_m = 16.0 * dp;
+            let in_w = mw - pad_m * 2.0;
+
+            // Header + Close button
+            renderer.text(gl, &mut ui_batch, "Offline Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
+            let close_r = Rect::new(mx + mw - pad_m - 26.0 * dp, my + 12.0 * dp, 26.0 * dp, 26.0 * dp);
+            ui_batch.rect(close_r, pal.surface_2, 13.0 * dp);
+            ui_batch.outline(close_r, pal.border, 13.0 * dp, 1.0 * dp);
+            let xtw = renderer.measure("X", 11.0 * dp, 22.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "X", close_r.x + (close_r.w - xtw) * 0.5, close_r.y + 17.2 * dp, 11.0 * dp, 22.0 * dp, pal.text, Weight::Bold);
+            self.hits.push(HitBox { rect: close_r, action: Action::CloseDbModal });
+
+            // Local DB stats & build info
+            let (stops_n, routes_n) = self.router.stats();
+            let built = if self.db_prefs.installed_built_at.is_empty() {
+                "Bundled".to_string()
+            } else {
+                self.db_prefs.installed_built_at.replace('T', " ").replace('Z', " UTC")
+            };
+            let stats_line = format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours));
+            let built_line = format!("Built: {built}  •  Checked: {}", format_age(self.db_prefs.last_check_epoch));
+            renderer.text(gl, &mut ui_batch, &stats_line, mx + pad_m, my + 52.0 * dp, 11.2 * dp, in_w, pal.text, Weight::Regular);
+            renderer.text(gl, &mut ui_batch, &built_line, mx + pad_m, my + 70.0 * dp, 10.0 * dp, in_w, pal.muted, Weight::Regular);
+
+            // Live status pill
+            let st_r = Rect::new(mx + pad_m, my + 82.0 * dp, in_w, 30.0 * dp);
+            let (st_bg, st_fg) = if self.db_checking {
+                (pal.amber_bg, pal.amber_text)
+            } else if self.db_status_msg.contains("Updated") || self.db_status_msg.contains("up to date") {
+                (pal.green_bg, pal.green_text)
+            } else {
+                (pal.surface_2, pal.muted)
+            };
+            ui_batch.rect(st_r, st_bg, 9.0 * dp);
+            renderer.text(gl, &mut ui_batch, &self.db_status_msg, st_r.x + 10.0 * dp, st_r.y + 19.2 * dp, 10.6 * dp, in_w - 20.0 * dp, st_fg, Weight::Bold);
+
+            // Auto-update interval pills (Off, 6h, 12h, 24h, 7d)
+            renderer.text(gl, &mut ui_batch, "Auto-update interval (no app update needed):", mx + pad_m, my + 132.0 * dp, 10.6 * dp, in_w, pal.muted, Weight::Bold);
+            let gap_i = 6.0 * dp;
+            let n_int = INTERVAL_OPTIONS.len() as f32;
+            let iw = (in_w - gap_i * (n_int - 1.0)) / n_int;
+            let iy = my + 142.0 * dp;
+            let ih = 32.0 * dp;
+            for (idx_i, &(hrs, lbl)) in INTERVAL_OPTIONS.iter().enumerate() {
+                let ir = Rect::new(mx + pad_m + idx_i as f32 * (iw + gap_i), iy, iw, ih);
+                let active = self.db_prefs.interval_hours == hrs;
+                ui_batch.rect(ir, if active { pal.btn_bg } else { pal.surface_2 }, 10.0 * dp);
+                ui_batch.outline(ir, if active { pal.btn_bg } else { pal.border }, 10.0 * dp, if active { 1.4 * dp } else { 1.0 * dp });
+                let ltw = renderer.measure(lbl, 11.0 * dp, iw - 4.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, lbl, ir.x + (iw - ltw) * 0.5, ir.y + 20.5 * dp, 11.0 * dp, iw - 4.0, if active { pal.btn_text } else { pal.text }, Weight::Bold);
+                self.hits.push(HitBox { rect: ir, action: Action::SetDbInterval(hrs) });
+            }
+
+            // Primary "Check & Update Now" button
+            let upd_r = Rect::new(mx + pad_m, my + 188.0 * dp, in_w, 38.0 * dp);
+            let upd_bg = if self.db_checking { Rgba::hex(0xD97706) } else { Rgba::hex(0x2563EB) };
+            ui_batch.rect(upd_r, upd_bg, 11.0 * dp);
+            let upd_lbl = if self.db_checking { "Updating database…" } else { "Check & Update Now" };
+            let utw = renderer.measure(upd_lbl, 12.0 * dp, in_w - 16.0 * dp, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, upd_lbl, upd_r.x + (in_w - utw) * 0.5, upd_r.y + 23.5 * dp, 12.0 * dp, in_w - 16.0 * dp, Rgba::hex(0xFFFFFF), Weight::Bold);
+            if !self.db_checking {
+                self.hits.push(HitBox { rect: upd_r, action: Action::CheckDbUpdateNow });
+            }
+
+            // Footer note
+            renderer.text(
+                gl,
+                &mut ui_batch,
+                "GitHub Actions rebuilds GTFS every 6h • OTA ~3 MB gzipped",
+                mx + pad_m,
+                my + 246.0 * dp,
+                9.5 * dp,
+                in_w,
+                pal.muted,
+                Weight::Regular,
+            );
         }
 
         renderer.draw_layer(gl, &ui_batch, (screen.0 as i32, screen.1 as i32), false);

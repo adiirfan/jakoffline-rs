@@ -905,6 +905,7 @@ dependencies = [
 name = "jak-ui"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "holo-glass",
  "holo-glass-draw",
  "holo-glass-platform",
@@ -913,6 +914,7 @@ dependencies = [
  "jak-router",
  "serde",
  "serde_json",
+ "ureq",
  "wgpu",
 ]
 

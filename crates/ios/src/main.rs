@@ -638,7 +638,21 @@ mod ios_app {
         );
         renderer.load_fonts();
 
-        let db_path = res_dir.join("tj_offline.db");
+        let docs_dir = std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join("Documents"));
+        let seed_db = res_dir.join("tj_offline.db");
+        let db_path = if let Some(ref docs) = docs_dir {
+            let _ = std::fs::create_dir_all(docs);
+            let writable_db = docs.join("tj_offline.db");
+            let needs_seed = std::fs::metadata(&writable_db).map(|m| m.len() < 1_000_000).unwrap_or(true);
+            if needs_seed && seed_db.is_file() {
+                let _ = std::fs::copy(&seed_db, &writable_db);
+            }
+            if writable_db.is_file() { writable_db } else { seed_db }
+        } else {
+            seed_db
+        };
         let pm_path = res_dir.join("jakarta.pmtiles");
         let gguf_candidate = res_dir.join("tj-qwen35-0.8b-Q4_K_M.gguf");
         let model_path = if gguf_candidate.is_file() { Some(gguf_candidate) } else { None };

@@ -1,0 +1,88 @@
+name: Update Offline Transit Database
+
+on:
+  schedule:
+    # Refresh every 6 hours (00:15, 06:15, 12:15, 18:15 UTC)
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild & publish even if upstream GTFS hash is unchanged'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'training/build_db.py'
+      - 'training/pois_jakarta.py'
+      - 'training/rail_jakarta.py'
+      - 'tools/publish_db.py'
+      - '.github/workflows/update-db.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-offline-db
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-db:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch previous db_manifest.json (if any)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/jak-db-out
+          gh release download db-latest -p db_manifest.json -D /tmp/jak-db-prev 2>/dev/null || true
+
+      - name: Download GTFS, compile & validate tj_offline.db
+        id: build
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 tools/publish_db.py \
+            --out-dir /tmp/jak-db-out \
+            --prev-manifest /tmp/jak-db-prev/db_manifest.json \
+            $FORCE_FLAG
+
+      - name: Publish rolling db-latest GitHub Release
+        if: steps.build.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Automated offline Jakarta transit database build (${{ steps.build.outputs.built_at_utc }}).
+          - Stops: ${{ steps.build.outputs.stops_count }} | Routes: ${{ steps.build.outputs.routes_count }}
+          - Compressed OTA size: ${{ steps.build.outputs.gz_mb }} MB (\`tj_offline.db.gz\`)
+          - SHA-256: \`${{ steps.build.outputs.db_sha256 }}\`
+
+          Apps automatically check \`db_manifest.json\` on the user-configured interval and hot-reload without needing an app update."
+          if gh release view db-latest >/dev/null 2>&1; then
+            gh release upload db-latest \
+              /tmp/jak-db-out/tj_offline.db.gz \
+              /tmp/jak-db-out/tj_offline.db \
+              /tmp/jak-db-out/db_manifest.json \
+              --clobber
+            gh release edit db-latest \
+              --title "Offline Transit Database (Latest)" \
+              --notes "$NOTES"
+          else
+            gh release create db-latest \
+              /tmp/jak-db-out/tj_offline.db.gz \
+              /tmp/jak-db-out/tj_offline.db \
+              /tmp/jak-db-out/db_manifest.json \
+              --title "Offline Transit Database (Latest)" \
+              --notes "$NOTES" \
+              --latest=false
+          fi
