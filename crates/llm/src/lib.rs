@@ -19,7 +19,7 @@ const TOOLS_BLOCK: &str = r#"# Tools
 You have access to the following functions:
 
 <tools>
-{"type":"function","function":{"name":"find_route","description":"Find Jakarta transit routes.","parameters":{"type":"object","properties":{"origin":{"type":"string"},"destination":{"type":"string"},"waypoints":{"type":"string","description":"Optional intermediate stopover(s) separated by | in order"},"time":{"type":"string"},"brt_only":{"type":"boolean"}},"required":["origin","destination"]}}}
+{"type":"function","function":{"name":"find_route","description":"Find Jakarta transit routes.","parameters":{"type":"object","properties":{"origin":{"type":"string"},"destination":{"type":"string"},"waypoints":{"type":"string","description":"Optional intermediate stopover(s) separated by | in order"},"time":{"type":"string"},"brt_only":{"type":"boolean"},"prefer_seat":{"type":"boolean","description":"Prefer earlier transfer stop near route start for better seat chance"}},"required":["origin","destination"]}}}
 </tools>
 
 Reply ONLY in this XML format:
@@ -39,6 +39,7 @@ value
 pub struct RouteFilters {
     pub cheaper: bool,
     pub bus_only: bool,
+    pub prefer_seat: bool,
     pub reversed: bool,
     pub alt_step: usize,
 }
@@ -195,6 +196,7 @@ impl LocalAssistant {
         let reset_alts = new_filters.alt_step == 0
             || new_filters.cheaper != self.filters.cheaper
             || new_filters.bus_only != self.filters.bus_only
+            || new_filters.prefer_seat != self.filters.prefer_seat
             || new_filters.reversed != self.filters.reversed;
         if reset_alts {
             self.shown_combos.clear();
@@ -234,6 +236,7 @@ impl LocalAssistant {
     fn build_query_options(&self, time_str: Option<&str>) -> RouteQueryOptions {
         let mut opts = RouteQueryOptions {
             time_str: time_str.map(|s| s.to_string()),
+            prefer_seat: self.filters.prefer_seat,
             ..Default::default()
         };
         if self.filters.cheaper {
@@ -308,8 +311,19 @@ impl LocalAssistant {
         let is_reverse = ["going back", "go back", "pulang", "balik", "reverse"]
             .iter()
             .any(|k| lower.contains(k));
+        let is_seat = [
+            "dapet duduk", "dapat duduk", "dapet kursi", "dapat kursi", "biar duduk",
+            "get a seat", "better seat", "seat chance", "prefer seat", "early board",
+            "earlier stop", "closer to start", "near terminus", "halte awal", "naik dari awal",
+            "biar ga berdiri", "biar gak berdiri", "gak berdiri", "ga berdiri",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
 
-        let is_short_followup = (is_alt || is_cheap || is_bus_only || is_reverse) && trimmed.split_whitespace().count() <= 4;
+        let is_short_followup = (is_alt || is_cheap || is_bus_only || is_reverse || is_seat)
+            && trimmed.split_whitespace().count() <= 5
+            && !lower.contains(" ke ")
+            && !lower.contains(" to ");
 
         if is_short_followup {
             let mut next_f = self.filters.clone();
@@ -322,6 +336,10 @@ impl LocalAssistant {
             }
             if is_bus_only {
                 next_f.bus_only = !next_f.bus_only;
+                next_f.alt_step = 0;
+            }
+            if is_seat {
+                next_f.prefer_seat = !next_f.prefer_seat;
                 next_f.alt_step = 0;
             }
             if is_reverse {
@@ -438,14 +456,16 @@ impl LocalAssistant {
         let mut llm_ms = 0.0;
         let mut time_str: Option<String> = None;
         let mut brt_only_override = false;
+        let mut seat_override = false;
         let mut llm_waypoints: Vec<String> = Vec::new();
 
-        let (raw_orig, raw_dest) = if let Some((o, d, wps, time_opt, brt_only, elapsed, backend)) = self.extract_via_embedded_llm(trimmed) {
+        let (raw_orig, raw_dest) = if let Some((o, d, wps, time_opt, brt_only, seat_flag, elapsed, backend)) = self.extract_via_embedded_llm(trimmed) {
             engine = format!("Qwen3.5-0.8B ({backend})");
             llm_ms = elapsed;
             llm_waypoints = wps;
             time_str = time_opt;
             brt_only_override = brt_only;
+            seat_override = seat_flag;
             (o, d)
         } else if let Some((o, d, elapsed)) = self.extract_pair_via_http_llm(trimmed) {
             engine = "Qwen3.5-0.8B (HTTP)".to_string();
@@ -519,7 +539,10 @@ impl LocalAssistant {
         if is_bus_only {
             self.filters.bus_only = true;
         }
-        if is_alt {
+        if is_seat || seat_override {
+            self.filters.prefer_seat = true;
+        }
+        if is_alt && !(is_seat || seat_override) {
             self.filters.alt_step += 1;
         } else if self.last_origin.as_deref() != Some(final_orig.as_str())
             || self.last_destination.as_deref() != Some(final_dest.as_str())
@@ -533,6 +556,9 @@ impl LocalAssistant {
         let mut opts = self.build_query_options(time_str.as_deref());
         if brt_only_override {
             opts.brt_only = true;
+        }
+        if is_seat || seat_override {
+            opts.prefer_seat = true;
         }
 
         // Clean intermediate waypoints from LoRA v2; also keep explicit multi-hop connector safety net
@@ -641,7 +667,7 @@ impl LocalAssistant {
         p
     }
 
-    fn extract_via_embedded_llm(&mut self, user_text: &str) -> Option<(String, String, Vec<String>, Option<String>, bool, f64, String)> {
+    fn extract_via_embedded_llm(&mut self, user_text: &str) -> Option<(String, String, Vec<String>, Option<String>, bool, bool, f64, String)> {
         if !self.ensure_loaded() {
             return None;
         }
@@ -652,7 +678,10 @@ impl LocalAssistant {
             || lower.contains("brt")
             || lower.contains(':')
             || lower.contains("pagi")
-            || lower.contains("malam");
+            || lower.contains("malam")
+            || lower.contains("duduk")
+            || lower.contains("kursi")
+            || lower.contains("seat");
         let mode = if needs_extra_params { 1 } else { 2 };
         let t0 = Instant::now();
         let llm = self.embedded.as_mut()?;
@@ -703,7 +732,11 @@ impl LocalAssistant {
             .get("brt_only")
             .map(|s| s.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        Some((o, d, waypoints, time_opt, brt_only, elapsed_ms, backend))
+        let prefer_seat = params
+            .get("prefer_seat")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Some((o, d, waypoints, time_opt, brt_only, prefer_seat, elapsed_ms, backend))
     }
 
     fn extract_pair_via_http_llm(&self, user_text: &str) -> Option<(String, String, f64)> {
@@ -1101,6 +1134,7 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
     let mut tags = Vec::new();
     if filters.cheaper { tags.push("Cheapest"); }
     if filters.bus_only { tags.push("Bus Only"); }
+    if filters.prefer_seat { tags.push("Seat First"); }
     if filters.reversed { tags.push("Reversed"); }
     if filters.alt_step > 0 { tags.push("Alternative"); }
     let tag_str = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" • ")) };
@@ -1353,5 +1387,154 @@ mod tests {
         println!("\nSUMMARY: Regression {reg_pass}/{reg_total} | Multi-stop {multi_pass}/{}", multi_cases.len());
         assert_eq!(reg_pass, reg_total, "Regression detected!");
         assert!(multi_pass >= multi_cases.len() - 1, "Too many multi-stop failures ({multi_pass}/{})", multi_cases.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn eval_lora_v3_regression_multistop_and_seat() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        let gguf = std::env::var("JAK_EVAL_GGUF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v3-Q4_K_M.gguf"));
+        assert!(db.is_file(), "DB missing");
+        assert!(gguf.is_file(), "GGUF missing: {}", gguf.display());
+
+        let router = TransitRouter::open(db).expect("load db");
+        let mut a = LocalAssistant::with_model(Some(gguf), None);
+        assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
+
+        println!("\n=== A. REGRESSION SUITE (Single-route, Follow-up, GPS, Typo) ===");
+        let mut reg_pass = 0;
+        let reg_cases: &[(&str, Option<&str>, &str, &str)] = &[
+            ("dari halte layur ke pik 2", None, "layur", "pik 2"),
+            ("from Blok M to Stasiun Manggarai", None, "blok m", "manggarai"),
+            ("dari pik2 ke pamulanh", None, "pik 2", "pamulang"),
+            ("Mau ke velbak", Some("@gps:-6.0405,106.6928|Tokyo Riverside Selatan"), "my location", "velbak"),
+            ("dari pluit 1 ke mayestik", None, "pluit 1", "mayestik"),
+            ("dari pulo gadung ke bandara soekarno hatta", None, "pulo gadung", "soekarno"),
+            ("i am from tanjung duren, about to go to pik 2", None, "tanjung duren", "pik 2"),
+        ];
+        for (q, gps, exp_o, exp_d) in reg_cases {
+            a.reset_conversation();
+            a.gps_origin = gps.map(|s| s.to_string());
+            let t = a.ask(&router, q);
+            let ok = t.route.as_ref().is_some_and(|r| {
+                r.status == "ok"
+                    && r.waypoints.is_empty()
+                    && r.origin.to_lowercase().contains(exp_o)
+                    && r.destination.to_lowercase().contains(exp_d)
+            });
+            println!("  [{}] ({:.0}ms) {q} => {}", if ok { "PASS" } else { "FAIL" }, t.llm_ms, t.reply);
+            if ok { reg_pass += 1; }
+        }
+        // Follow-up: change destination
+        a.reset_conversation();
+        a.gps_origin = None;
+        let t_base = a.ask(&router, "dari shelter pik 2 ke halim perdana kusuma");
+        let t_fu = a.ask(&router, "how about going to manggarai?");
+        let fu_ok = t_fu.route.as_ref().is_some_and(|r| {
+            r.status == "ok" && r.origin.to_lowercase().contains("pik 2") && r.destination.to_lowercase().contains("manggarai")
+        });
+        println!("  [{}] ({:.0}ms) follow-up 'how about going to manggarai?' => {}", if fu_ok { "PASS" } else { "FAIL" }, t_fu.llm_ms, t_fu.reply);
+        if t_base.route.as_ref().is_some_and(|r| r.status == "ok") && fu_ok { reg_pass += 1; }
+        let reg_total = reg_cases.len() + 1;
+
+        println!("\n=== B. MULTI-STOP SUITE ===");
+        let mut multi_pass = 0;
+        let multi_cases: &[(&str, Option<&str>, usize, &str)] = &[
+            ("Mau pergi dari pik terus ke velbak terus ke manggarai", None, 3, "velbak"),
+            ("Gua mau jemput temen di Senayan dulu dari PIK 2 baru pulang ke Manggarai", None, 3, "senayan"),
+            ("Dari PIK pengen makan di Blok M, abis makan lanjut ke Kemang", None, 3, "blok m"),
+            ("Stop by Grand Indonesia on the way from PIK 2 to Manggarai", None, 3, "grand indonesia"),
+            ("I'm at Halte Layur, need to drop by Senayan before heading to Blok M", None, 3, "senayan"),
+            ("Mau ke Blok M dari PIK 2 tapi mampir Senayan dulu ya", None, 3, "senayan"),
+            ("Mau mampir Senayan dulu baru pulang ke Manggarai", Some("@gps:-6.0405,106.6928|Tokyo Riverside Selatan"), 3, "senayan"),
+            ("dari pik 2 ke senayan lalu ke blok m terus ke manggarai", None, 4, "blok m"),
+        ];
+        for (q, gps, min_wps, must_mid) in multi_cases {
+            a.reset_conversation();
+            a.gps_origin = gps.map(|s| s.to_string());
+            let t = a.ask(&router, q);
+            let ok = t.route.as_ref().is_some_and(|r| {
+                r.status == "ok"
+                    && r.waypoints.len() >= *min_wps
+                    && r.waypoints[1..r.waypoints.len() - 1]
+                        .iter()
+                        .any(|w| w.to_lowercase().contains(must_mid))
+            });
+            let wps_dbg = t.route.as_ref().map(|r| format!("{:?}", r.waypoints)).unwrap_or_default();
+            println!("  [{}] ({:.0}ms) {q} => wps={wps_dbg}", if ok { "PASS" } else { "FAIL" }, t.llm_ms);
+            if ok { multi_pass += 1; }
+        }
+
+        println!("\n=== C. SEAT-FIRST & PARALLEL FEEDER SUITE (v3 NEW!) ===");
+        let mut seat_pass = 0;
+        let seat_cases: &[(&str, Option<&str>, &str, &str)] = &[
+            ("dari tanjung duren ke pik 2 biar dapet duduk", None, "tanjung duren", "pik 2"),
+            ("dari halte layur ke pik 2 pengen dapet kursi, gapapa agak lama", None, "layur", "pik 2"),
+            ("from tanjung duren to pik 2, prefer earlier transfer stop for a better chance to get a seat", None, "tanjung duren", "pik 2"),
+            ("i am from tanjung duren, about to go to pik 2, sacrifice some time to get a seat", None, "tanjung duren", "pik 2"),
+            ("mau ke pik 2 biar dapet duduk", Some("@gps:-6.1745,106.7897|Tanjung Duren Arah Timur"), "my location", "pik 2"),
+            ("go to pik 2, prefer seat even if longer", Some("@gps:-6.1745,106.7897|Tanjung Duren Arah Timur"), "my location", "pik 2"),
+        ];
+        for (q, gps, exp_o, exp_d) in seat_cases {
+            a.reset_conversation();
+            a.gps_origin = gps.map(|s| s.to_string());
+            let t = a.ask(&router, q);
+            let t31_seq = t.route.as_ref().and_then(|r| {
+                r.options.first().and_then(|o| o.legs.iter().find(|l| l.route == "T31").map(|l| l.board_stop_seq))
+            });
+            let ok = t.filters.prefer_seat
+                && t.route.as_ref().is_some_and(|r| {
+                    r.status == "ok"
+                        && r.origin.to_lowercase().contains(exp_o)
+                        && r.destination.to_lowercase().contains(exp_d)
+                })
+                && t31_seq.is_some_and(|s| s <= 2);
+            println!(
+                "  [{}] ({:.0}ms) seat={} T31_seq={:?} | {q} => {}",
+                if ok { "PASS" } else { "FAIL" },
+                t.llm_ms,
+                t.filters.prefer_seat,
+                t31_seq,
+                t.reply
+            );
+            if ok { seat_pass += 1; }
+        }
+        // Seat-first follow-up turn
+        a.reset_conversation();
+        a.gps_origin = None;
+        let t_n = a.ask(&router, "dari tanjung duren ke pik 2");
+        let has_3f_9e = t_n.route.as_ref().is_some_and(|r| {
+            r.options.iter().any(|o| {
+                o.legs.iter().any(|l| {
+                    l.route == "3F" || l.route == "9E" || l.alt_routes.iter().any(|x| x == "3F" || x == "9E")
+                })
+            })
+        });
+        let t_s = a.ask(&router, "kalo biar dapet duduk gimana?");
+        let s_fu_seq = t_s.route.as_ref().and_then(|r| {
+            r.options.first().and_then(|o| o.legs.iter().find(|l| l.route == "T31").map(|l| l.board_stop_seq))
+        });
+        let s_fu_ok = has_3f_9e && t_s.filters.prefer_seat && s_fu_seq.is_some_and(|s| s <= 2);
+        println!(
+            "  [{}] ({:.0}ms) follow-up seat: has_3f_9e={} seat={} T31_seq={:?} => {}",
+            if s_fu_ok { "PASS" } else { "FAIL" },
+            t_s.llm_ms,
+            has_3f_9e,
+            t_s.filters.prefer_seat,
+            s_fu_seq,
+            t_s.reply
+        );
+        if s_fu_ok { seat_pass += 1; }
+        let seat_total = seat_cases.len() + 1;
+
+        println!(
+            "\nSUMMARY: Regression {reg_pass}/{reg_total} | Multi-stop {multi_pass}/{} | Seat-First {seat_pass}/{seat_total}",
+            multi_cases.len()
+        );
+        assert_eq!(reg_pass, reg_total, "Regression detected!");
+        assert!(multi_pass >= multi_cases.len() - 1, "Too many multi-stop failures");
+        assert_eq!(seat_pass, seat_total, "Seat-first eval failure!");
     }
 }

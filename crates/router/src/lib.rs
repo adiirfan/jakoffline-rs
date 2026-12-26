@@ -302,6 +302,12 @@ pub struct RouteLeg {
     pub coords: Vec<[f64; 2]>,
     pub board_coord: [f64; 2],
     pub alight_coord: [f64; 2],
+    /// 1-indexed boarding position from the route's origin terminus (1 = terminus/empty bus, 2 = 2nd stop, ...).
+    #[serde(default)]
+    pub board_stop_seq: usize,
+    /// Parallel active routes that directly serve the exact same board_stop -> alight_stop segment.
+    #[serde(default)]
+    pub alt_routes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -381,6 +387,8 @@ pub struct RouteQueryOptions {
     pub exclude_combos: Vec<Vec<String>>,
     pub avoid_modes: Vec<String>,
     pub preference: String,
+    /// Prefer transferring/boarding closer to a long route's origin terminus for a better chance to get a seat.
+    pub prefer_seat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -997,6 +1005,7 @@ impl TransitRouter {
         max_transfers: usize,
         prefer_brt_backbone: bool,
         soft_avoid: &HashSet<String>,
+        seat_pen_per_stop_sec: f64,
         orig_coord: [f64; 2],
         dest_coord: [f64; 2],
         orig_matched: Option<&str>,
@@ -1061,20 +1070,57 @@ impl TransitRouter {
                         cat_pen += 600.0;
                     }
                 }
-                let t_pen = if r > 1 { TRANSFER_PENALTY_SEC } else { 0.0 };
+                let t_pen = if r > 1 {
+                    if seat_pen_per_stop_sec > 0.0 { TRANSFER_PENALTY_SEC * 0.45 } else { TRANSFER_PENALTY_SEC }
+                } else {
+                    0.0
+                };
                 let av_pen = if soft_avoid.contains(&route.short_name.to_lowercase()) { 1800.0 } else { 0.0 };
                 let board_overhead = wait_pen + cat_pen + t_pen + av_pen;
+                let can_seat_bias = seat_pen_per_stop_sec > 0.0
+                    && r >= 2
+                    && t_stops.len() >= 10
+                    && route.category != "Mikrotrans";
 
                 let mut best_board_eff = inf;
                 let mut best_board_idx: Option<usize> = None;
                 let mut best_board_dep = 0;
                 let mut best_board_sid = String::new();
 
+                // Secondary seat-first board tracker: prefers boarding near the route's terminus (low idx)
+                // and is ONLY applied on long rides (ride_sec >= 1500s / 25 min), so short feeder hops
+                // like `1 (Senayan -> ASEAN/Blok M)` are never penalized!
+                let mut seat_board_eff = inf;
+                let mut seat_board_idx: Option<usize> = None;
+                let mut seat_board_dep = 0;
+                let mut seat_board_sid = String::new();
+
                 for (idx, (sid, arr_sec, dep_sec)) in t_stops.iter().enumerate() {
                     if let Some(b_idx) = best_board_idx {
                         if sid != &best_board_sid {
                             let ride_sec = (*arr_sec - best_board_dep).max(0);
-                            let arr_cost = best_board_eff + *arr_sec as f64;
+                            let mut arr_cost = best_board_eff + *arr_sec as f64;
+                            let mut chosen_b_idx = b_idx;
+                            let mut chosen_b_sid = &best_board_sid;
+                            let mut chosen_ride_sec = ride_sec;
+
+                            if can_seat_bias && ride_sec >= 1500 {
+                                // Apply seat penalty to standard boarder on long rides
+                                arr_cost += (b_idx as f64).min(12.0) * seat_pen_per_stop_sec;
+                                if let Some(sb_idx) = seat_board_idx {
+                                    if sid != &seat_board_sid {
+                                        let s_ride = (*arr_sec - seat_board_dep).max(0);
+                                        let s_cost = seat_board_eff + *arr_sec as f64;
+                                        if s_cost < arr_cost {
+                                            arr_cost = s_cost;
+                                            chosen_b_idx = sb_idx;
+                                            chosen_b_sid = &seat_board_sid;
+                                            chosen_ride_sec = s_ride;
+                                        }
+                                    }
+                                }
+                            }
+
                             if arr_cost < *cur_cost.get(sid).unwrap_or(&inf)
                                 && arr_cost < *round_cost[r - 1].get(sid).unwrap_or(&inf)
                             {
@@ -1082,11 +1128,11 @@ impl TransitRouter {
                                 cur_parent.insert(
                                     sid.clone(),
                                     Parent::Ride {
-                                        board_sid: best_board_sid.clone(),
+                                        board_sid: chosen_b_sid.clone(),
                                         tid: tid.clone(),
-                                        b_idx,
+                                        b_idx: chosen_b_idx,
                                         a_idx: idx,
-                                        ride_sec,
+                                        ride_sec: chosen_ride_sec,
                                         hw,
                                         prev_round: r - 1,
                                     },
@@ -1101,6 +1147,8 @@ impl TransitRouter {
                     {
                         best_board_eff = inf;
                         best_board_idx = None;
+                        seat_board_eff = inf;
+                        seat_board_idx = None;
                     }
 
                     if let Some(&pc) = prev_cost.get(sid) {
@@ -1116,15 +1164,21 @@ impl TransitRouter {
                                 }
                             }
                         }
-                        // Standard RAPTOR trip-boarding invariant: minimize (pc + overhead - dep_sec)
-                        // so boarding at a later stop along a loop trip (e.g. Slipi Kemanggisan 1 after u-turn)
-                        // beats boarding earlier and riding around the u-turn!
                         let cand_eff = pc + board_overhead + reboard_pen - *dep_sec as f64;
                         if cand_eff < best_board_eff {
                             best_board_eff = cand_eff;
                             best_board_idx = Some(idx);
                             best_board_dep = *dep_sec;
                             best_board_sid = sid.clone();
+                        }
+                        if can_seat_bias {
+                            let seat_cand_eff = cand_eff + (idx as f64).min(12.0) * seat_pen_per_stop_sec;
+                            if seat_cand_eff < seat_board_eff {
+                                seat_board_eff = seat_cand_eff;
+                                seat_board_idx = Some(idx);
+                                seat_board_dep = *dep_sec;
+                                seat_board_sid = sid.clone();
+                            }
                         }
                     }
                 }
@@ -1219,6 +1273,21 @@ impl TransitRouter {
                     }
                     visited_stops.insert(b);
                     visited_stops.insert(a);
+                }
+                // Reject useless origin-detour loops (e.g. riding 8K -> 8 back to Tanjung Duren Arah Timur
+                // when Tanjung Duren Arah Timur is already an immediate origin stop!).
+                if !has_loop && opt.legs.len() >= 2 {
+                    let orig_stop_norms: HashSet<String> = orig_seeds
+                        .iter()
+                        .filter(|(_, s)| s.walk_m <= 650)
+                        .filter_map(|(sid, _)| self.stops.get(sid).map(|st| normalize_text(&st.name)))
+                        .collect();
+                    for leg in opt.legs.iter().skip(1) {
+                        if orig_stop_norms.contains(&normalize_text(&leg.board_stop)) {
+                            has_loop = true;
+                            break;
+                        }
+                    }
                 }
                 if !has_loop && opt.legs.len() >= 2 {
                     if let Some(last) = opt.legs.last() {
@@ -1412,6 +1481,8 @@ impl TransitRouter {
                         coords,
                         board_coord: [bs.lon, bs.lat],
                         alight_coord: [as_.lon, as_.lat],
+                        board_stop_seq: b_idx + 1,
+                        alt_routes: Vec::new(),
                     });
                     leg_sids.push((board_sid, alight_sid));
                     leg_dists.push(dist_km);
@@ -1618,6 +1689,7 @@ impl TransitRouter {
             max_tr,
             false,
             &soft_av,
+            0.0,
             orig_coord,
             dest_coord,
             orig_matched.as_deref(),
@@ -1631,11 +1703,90 @@ impl TransitRouter {
                 max_tr,
                 true,
                 &soft_av,
+                0.0,
                 orig_coord,
                 dest_coord,
                 orig_matched.as_deref(),
                 dest_matched.as_deref(),
             ));
+        }
+
+        // Seat-first / early-boarding passes: favor transferring closer to a long route's terminus
+        // (e.g. boarding T31 at Blok M [stop #1] or ASEAN/CSW [stop #2] instead of crowded Petamburan [stop #6])!
+        if opts.prefer_seat {
+            let seat_tr = max_tr.max(3);
+            for seat_pen in [950.0_f64, 1750.0_f64] {
+                all_cands.extend(self.run_raptor_pass(
+                    &orig_seeds,
+                    &dest_seeds,
+                    &active_trips,
+                    seat_tr,
+                    false,
+                    &soft_av,
+                    seat_pen,
+                    orig_coord,
+                    dest_coord,
+                    orig_matched.as_deref(),
+                    dest_matched.as_deref(),
+                ));
+                if !opts.brt_only {
+                    all_cands.extend(self.run_raptor_pass(
+                        &orig_seeds,
+                        &dest_seeds,
+                        &active_trips,
+                        seat_tr,
+                        true,
+                        &soft_av,
+                        seat_pen,
+                        orig_coord,
+                        dest_coord,
+                        orig_matched.as_deref(),
+                        dest_matched.as_deref(),
+                    ));
+                }
+            }
+        }
+
+        // Feeder-diversification passes: when a shared corridor has multiple parallel feeder buses
+        // (e.g. Tanjung Duren -> Petamburan/Senayan served by 9A, 3F, 9E, 9) leading into a single
+        // bottleneck trunk like T31, soft-avoiding the winning feeder surfaces 3F and 9E as Options 2 & 3!
+        if !all_cands.is_empty() {
+            let mut div_av = soft_av.clone();
+            let seat_p = if opts.prefer_seat { 420.0 } else { 0.0 };
+            for _ in 0..2 {
+                // Find the shortest/feeder leg of the current fastest candidate that isn't already avoided
+                let feeder_to_avoid = all_cands
+                    .iter()
+                    .filter(|(_, o)| o.legs.len() >= 2)
+                    .min_by_key(|(_, o)| o.est_total_min)
+                    .and_then(|(_, o)| {
+                        // Prefer avoiding a feeder leg (not the longest bottleneck trunk leg!)
+                        let max_leg_min = o.legs.iter().map(|l| l.est_ride_min).max().unwrap_or(0);
+                        o.legs
+                            .iter()
+                            .find(|l| {
+                                let k = l.route.to_lowercase();
+                                !div_av.contains(&k) && l.est_ride_min < max_leg_min
+                            })
+                            .or_else(|| o.legs.first().filter(|l| !div_av.contains(&l.route.to_lowercase())))
+                            .map(|l| l.route.to_lowercase())
+                    });
+                let Some(f_route) = feeder_to_avoid else { break };
+                div_av.insert(f_route);
+                all_cands.extend(self.run_raptor_pass(
+                    &orig_seeds,
+                    &dest_seeds,
+                    &active_trips,
+                    max_tr,
+                    false,
+                    &div_av,
+                    seat_p,
+                    orig_coord,
+                    dest_coord,
+                    orig_matched.as_deref(),
+                    dest_matched.as_deref(),
+                ));
+            }
         }
 
         // Outer-suburb / regional hub fallback: expand radius progressively (1.8 km -> 6.5 km)
@@ -1653,6 +1804,7 @@ impl TransitRouter {
                     max_tr,
                     false,
                     &soft_av,
+                    0.0,
                     orig_coord,
                     dest_coord,
                     orig_matched.as_deref(),
@@ -1673,7 +1825,11 @@ impl TransitRouter {
             .map(|(_, j)| j.est_total_min)
             .min()
             .unwrap_or(60);
-        let max_sane_min = ((best_raw_min as f64) * 1.65).max(best_raw_min as f64 + 45.0) as i32;
+        let max_sane_min = if opts.prefer_seat {
+            ((best_raw_min as f64) * 1.75).max(best_raw_min as f64 + 60.0) as i32
+        } else {
+            ((best_raw_min as f64) * 1.65).max(best_raw_min as f64 + 45.0) as i32
+        };
 
         for (_, j) in all_cands {
             // Reject nonsensical detours (>1.65x fastest or >+45 min over fastest)
@@ -1687,10 +1843,30 @@ impl TransitRouter {
             let walk_pen_min = (j.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0)
                 + j.walk_end.as_ref().map(|w| w.walk_m).unwrap_or(0)) as f64
                 * 0.018;
-            let sc = if opts.preference == "cheapest" {
-                j.est_fare_idr as f64 * 0.03 + j.est_total_min as f64 * 0.5 + j.transfers as f64 * 6.0 + walk_pen_min * 0.5 + overlap_pen * 0.5
+            // When `prefer_seat` is active, strongly reward transferring onto long trunk legs closer to their origin terminus
+            // (#1 terminus = 0, #2 CSW/ASEAN = +6m, #3+ = +6m + 22m per extra downstream stop).
+            let seat_pen_min: f64 = if opts.prefer_seat {
+                j.legs
+                    .iter()
+                    .enumerate()
+                    .filter(|(li, l)| *li >= 1 && (l.est_ride_min >= 20 || l.num_stops >= 6))
+                    .map(|(_, l)| {
+                        let s = l.board_stop_seq.saturating_sub(1).min(12);
+                        match s {
+                            0 => 0.0,
+                            1 => 6.0,
+                            n => 6.0 + ((n - 1) as f64) * 22.0,
+                        }
+                    })
+                    .sum()
             } else {
-                j.est_total_min as f64 + j.transfers as f64 * 10.0 + extra_fare_units * 10.0 + walk_pen_min + overlap_pen
+                0.0
+            };
+            let tr_weight = if opts.prefer_seat { 4.5 } else { 10.0 };
+            let sc = if opts.preference == "cheapest" {
+                j.est_fare_idr as f64 * 0.03 + j.est_total_min as f64 * 0.5 + j.transfers as f64 * 6.0 + walk_pen_min * 0.5 + overlap_pen * 0.5 + seat_pen_min * 0.8
+            } else {
+                j.est_total_min as f64 + j.transfers as f64 * tr_weight + extra_fare_units * 10.0 + walk_pen_min + overlap_pen + seat_pen_min
             };
             let sig: Vec<(String, String, String)> = j.legs.iter().map(|l| (l.route.clone(), l.board_stop.clone(), l.alight_stop.clone())).collect();
             if by_sig.get(&sig).map(|(p, _)| sc < *p).unwrap_or(true) {
@@ -1702,16 +1878,26 @@ impl TransitRouter {
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut chosen: Vec<RouteOption> = Vec::new();
-        let mut used_combos: HashSet<Vec<String>> = HashSet::new();
+        let mut used_keys: HashSet<Vec<String>> = HashSet::new();
         for (_, j) in &ranked {
             let combo: Vec<String> = j.legs.iter().map(|l| l.route.to_lowercase()).collect();
             if excl.contains(&combo) {
                 continue;
             }
-            if used_combos.contains(&combo) && !chosen.is_empty() {
+            // In Seat-First mode, allow the same route combo if it boards a long leg at an earlier stop
+            // (e.g. 3F -> T31 at Senayan vs 3F -> 1 -> T31 at ASEAN/Blok M)!
+            let dedup_key: Vec<String> = if opts.prefer_seat {
+                j.legs
+                    .iter()
+                    .map(|l| format!("{}@{}", l.route.to_lowercase(), l.board_stop.to_lowercase()))
+                    .collect()
+            } else {
+                combo
+            };
+            if used_keys.contains(&dedup_key) && !chosen.is_empty() {
                 continue;
             }
-            used_combos.insert(combo);
+            used_keys.insert(dedup_key);
             chosen.push(j.clone());
             if chosen.len() >= 3 {
                 break;
@@ -1724,6 +1910,7 @@ impl TransitRouter {
         }
         for (i, o) in chosen.iter_mut().enumerate() {
             o.option = i + 1;
+            self.populate_parallel_alt_routes(o, &active_trips);
         }
 
         RouteResponse {
@@ -1941,11 +2128,135 @@ impl TransitRouter {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
+
+    /// Populate `alt_routes` on each leg with other active routes that directly serve the exact same
+    /// `board_stop -> alight_stop` segment in similar time (e.g. `3F`, `9E`, `9` alongside `9A` on
+    /// `Tanjung Duren Arah Timur -> Petamburan`) so commuters know every equivalent bus at that halte.
+    fn populate_parallel_alt_routes(&self, opt: &mut RouteOption, active_trips: &HashMap<String, i32>) {
+        for leg in &mut opt.legs {
+            let b_norm = normalize_text(&leg.board_stop);
+            let a_norm = normalize_text(&leg.alight_stop);
+            let Some(b_sids) = self.stops_by_norm.get(&b_norm) else { continue };
+            let Some(a_sids) = self.stops_by_norm.get(&a_norm) else { continue };
+            let a_set: HashSet<&String> = a_sids.iter().collect();
+            let max_sec = (leg.est_ride_min.max(1) as i32) * 60 + 600;
+            let mut found: Vec<(i32, String)> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            seen.insert(leg.route.to_lowercase());
+            for b_sid in b_sids {
+                let Some(tids) = self.stop_trips.get(b_sid) else { continue };
+                for tid in tids {
+                    if !active_trips.contains_key(tid) {
+                        continue;
+                    }
+                    let trip = &self.trips[tid];
+                    let route = &self.routes[&trip.route_id];
+                    if route.mode != leg.mode {
+                        continue;
+                    }
+                    let key = route.short_name.to_lowercase();
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let Some(t_stops) = self.trip_stops.get(tid) else { continue };
+                    let mut b_dep: Option<(usize, i32)> = None;
+                    for (idx, (sid, arr_s, dep_s)) in t_stops.iter().enumerate() {
+                        if sid == b_sid && b_dep.is_none() {
+                            b_dep = Some((idx, *dep_s));
+                        } else if let Some((bi, bd)) = b_dep {
+                            if a_set.contains(sid) && idx > bi {
+                                let ride = (*arr_s - bd).max(0);
+                                if ride <= max_sec {
+                                    seen.insert(key);
+                                    found.push((ride, route.short_name.clone()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            found.sort_by_key(|(ride, _)| *ride);
+            leg.alt_routes = found.into_iter().take(4).map(|(_, r)| r).collect();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tanjung_duren_to_pik2_shows_3f_9e_and_seat_first_early_boarding() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.exists() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("open db");
+
+        // 1) Normal Tanjung Duren -> PIK 2: should show multiple options including 3F / 9E AND parallel alt_routes!
+        let opts = RouteQueryOptions {
+            time_str: Some("10:00".to_string()),
+            ..Default::default()
+        };
+        let res = router.find_route("Tanjung Duren", "PIK 2", &opts);
+        assert_eq!(res.status, "ok");
+        println!("=== Tanjung Duren -> PIK 2 (Normal) ===");
+        for o in &res.options {
+            let s: Vec<String> = o
+                .legs
+                .iter()
+                .map(|l| format!("{}(alt={:?}, seq=#{}: {}->{})", l.route, l.alt_routes, l.board_stop_seq, l.board_stop, l.alight_stop))
+                .collect();
+            println!("  Opt {}: {}m Rp{} | {}", o.option, o.est_total_min, o.est_fare_idr, s.join(" -> "));
+        }
+        assert!(res.options.len() >= 2, "expected multiple route options");
+        let mentions_3f_or_9e = res.options.iter().any(|o| {
+            o.legs.iter().any(|l| {
+                l.route == "3F"
+                    || l.route == "9E"
+                    || l.alt_routes.iter().any(|a| a == "3F" || a == "9E")
+            })
+        });
+        assert!(mentions_3f_or_9e, "expected 3F or 9E to be suggested for Tanjung Duren -> PIK 2");
+
+        // 2) Seat-First Tanjung Duren -> PIK 2: should prefer boarding T31 closer to Blok M / ASEAN / Senayan!
+        let seat_opts = RouteQueryOptions {
+            time_str: Some("10:00".to_string()),
+            prefer_seat: true,
+            ..Default::default()
+        };
+        let res_seat = router.find_route("Tanjung Duren", "PIK 2", &seat_opts);
+        assert_eq!(res_seat.status, "ok");
+        println!("=== Tanjung Duren -> PIK 2 (Seat First / Early Board) ===");
+        for o in &res_seat.options {
+            let s: Vec<String> = o
+                .legs
+                .iter()
+                .map(|l| format!("{}(seq=#{}: {}->{})", l.route, l.board_stop_seq, l.board_stop, l.alight_stop))
+                .collect();
+            println!("  Opt {}: {}m Rp{} | {}", o.option, o.est_total_min, o.est_fare_idr, s.join(" -> "));
+        }
+        let normal_t31_seq = res.options[0].legs.iter().find(|l| l.route == "T31").map(|l| l.board_stop_seq).unwrap_or(99);
+        let seat_t31_seq = res_seat.options[0].legs.iter().find(|l| l.route == "T31").map(|l| l.board_stop_seq).unwrap_or(99);
+        println!("T31 board_stop_seq: normal=#{normal_t31_seq} vs seat_first=#{seat_t31_seq}");
+        assert!(seat_t31_seq < normal_t31_seq, "expected seat_first to board T31 earlier than normal");
+
+        // 3) Seat-First Layur -> PIK 2: should prefer boarding T31 at Blok M (#1) or ASEAN/CSW (#2)!
+        let res_layur = router.find_route("Halte Layur", "PIK 2", &seat_opts);
+        assert_eq!(res_layur.status, "ok");
+        println!("=== Halte Layur -> PIK 2 (Seat First / Early Board) ===");
+        for o in &res_layur.options {
+            let s: Vec<String> = o
+                .legs
+                .iter()
+                .map(|l| format!("{}(seq=#{}: {}->{})", l.route, l.board_stop_seq, l.board_stop, l.alight_stop))
+                .collect();
+            println!("  Opt {}: {}m Rp{} | {}", o.option, o.est_total_min, o.est_fare_idr, s.join(" -> "));
+        }
+        let layur_t31_seq = res_layur.options[0].legs.iter().find(|l| l.route == "T31").map(|l| l.board_stop_seq).unwrap_or(99);
+        assert!(layur_t31_seq <= 2, "expected Layur->PIK2 seat_first to board T31 at Blok M (#1) or ASEAN/CSW (#2), got #{layur_t31_seq}");
+    }
 
     #[test]
     fn prefers_closer_shelter_pik2_over_mega_kuningan() {

@@ -45,6 +45,7 @@ TOOLS = [
                     "waypoints": {"type": "string", "description": "Optional intermediate stopover(s) separated by | in order (for multi-stop trips)."},
                     "time": {"type": "string", "description": "Optional 24h HH:MM if mentioned."},
                     "brt_only": {"type": "boolean", "description": "True for TransJakarta BRT corridors only."},
+                    "prefer_seat": {"type": "boolean", "description": "True when user prefers boarding/transferring closer to a route's start terminus for a better chance to get a seat even if it takes longer."},
                 },
                 "required": ["origin", "destination"],
             },

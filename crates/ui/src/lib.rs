@@ -65,6 +65,7 @@ pub enum Action {
     ToggleOther,
     ToggleCheaper,
     ToggleBusOnly,
+    ToggleSeatFirst,
     ToggleReverse,
     ClearChat,
     SelectOption(usize),
@@ -1732,6 +1733,22 @@ impl JakApp {
                     let _ = self.ai_tx.send(AiReq::SyncFilters(f));
                 }
             }
+            Action::ToggleSeatFirst => {
+                let mut f = self.filters.clone();
+                f.prefer_seat = !f.prefer_seat;
+                f.alt_step = 0;
+                if self.has_active_route() {
+                    let lbl = if f.prefer_seat {
+                        "Seat first (transfer closer to route start)"
+                    } else {
+                        "Fastest transfer (Seat first off)"
+                    };
+                    self.dispatch_filter_toggle(f, lbl);
+                } else {
+                    self.filters = f.clone();
+                    let _ = self.ai_tx.send(AiReq::SyncFilters(f));
+                }
+            }
             Action::ToggleReverse => {
                 if !self.has_active_route() {
                     return;
@@ -3135,7 +3152,21 @@ impl JakApp {
 
                                     let stops_hdr = format!("{} → {}", leg.board_stop, leg.alight_stop);
                                     renderer.text(gl, &mut ui_batch, &stops_hdr, br.x + bw + 7.0 * dp, iy + 12.2 * dp, 10.8 * dp, text_w - bw - 26.0 * dp, pal.text, Weight::Bold);
-                                    let meta = format!("{} • {} stops (~{} min) • arah {}", leg.category, leg.num_stops, leg.est_ride_min, leg.headsign);
+                                    let alt_hint = if !leg.alt_routes.is_empty() {
+                                        format!("or {} • ", leg.alt_routes.join(", "))
+                                    } else {
+                                        String::new()
+                                    };
+                                    let seat_hint = if li >= 1 && leg.board_stop_seq > 0 && (self.filters.prefer_seat || leg.est_ride_min >= 25) && leg.board_stop_seq <= 3 {
+                                        if leg.board_stop_seq == 1 {
+                                            "Stop #1 (terminus) • ".to_string()
+                                        } else {
+                                            format!("Stop #{} (early board) • ", leg.board_stop_seq)
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
+                                    let meta = format!("{seat_hint}{alt_hint}{} • {} stops (~{} min) • arah {}", leg.category, leg.num_stops, leg.est_ride_min, leg.headsign);
                                     renderer.text(gl, &mut ui_batch, &meta, tx0 + 16.0 * dp, iy + 28.0 * dp, 9.8 * dp, text_w - 18.0 * dp, pal.muted, Weight::Regular);
                                     iy += 37.0 * dp;
 
@@ -3283,25 +3314,28 @@ impl JakApp {
         let alt_lbl = if self.filters.alt_step > 0 && has_route {
             format!("✓ Alt #{}", self.filters.alt_step + 1)
         } else {
-            "Other Route".to_string()
+            "Other".to_string()
         };
-        let cheap_lbl = if self.filters.cheaper { "✓ Cheaper" } else { "Cheaper" };
-        let bus_lbl = if self.filters.bus_only { "✓ Bus Only" } else { "Bus Only" };
-        let rev_lbl = if self.filters.reversed && has_route { "⇄ Reversed" } else { "Reverse" };
+        let cheap_lbl = if self.filters.cheaper { "✓ Cheap" } else { "Cheaper" };
+        let bus_lbl = if self.filters.bus_only { "✓ Bus" } else { "Bus Only" };
+        let seat_lbl = if self.filters.prefer_seat { "✓ Seat" } else { "Seat" };
+        let rev_lbl = if self.filters.reversed && has_route { "⇄ Rev" } else { "Reverse" };
 
-        let pills: [(&str, bool, bool, Action); 4] = [
+        let pills: [(&str, bool, bool, Action); 5] = [
             (alt_lbl.as_str(), self.filters.alt_step > 0 && has_route, has_route, Action::ToggleOther),
             (cheap_lbl, self.filters.cheaper, true, Action::ToggleCheaper),
             (bus_lbl, self.filters.bus_only, true, Action::ToggleBusOnly),
+            (seat_lbl, self.filters.prefer_seat, true, Action::ToggleSeatFirst),
             (rev_lbl, self.filters.reversed && has_route, has_route, Action::ToggleReverse),
         ];
         let py = hy + 28.0 * dp;
         let ph = 26.0 * dp;
-        let mw = (inner_w - 18.0 * dp) / 4.0;
+        let pgap = 5.0 * dp;
+        let mw = (inner_w - pgap * 4.0) / 5.0;
         let dim_fg = Rgba([pal.muted.0[0], pal.muted.0[1], pal.muted.0[2], 0.42]);
         let dim_border = Rgba([pal.border.0[0], pal.border.0[1], pal.border.0[2], 0.45]);
         for (i, (lbl, is_active, enabled, act)) in pills.into_iter().enumerate() {
-            let r = Rect::new(panel_rect.x + pad + i as f32 * (mw + 6.0 * dp), py, mw, ph);
+            let r = Rect::new(panel_rect.x + pad + i as f32 * (mw + pgap), py, mw, ph);
             let (bg, fg, border_c) = if !enabled {
                 (pal.bg, dim_fg, dim_border)
             } else if is_active {
@@ -3311,8 +3345,8 @@ impl JakApp {
             };
             ui_batch.rect(r, bg, 13.0 * dp);
             ui_batch.outline(r, border_c, 13.0 * dp, if is_active { 1.4 * dp } else { 1.0 * dp });
-            let tw = renderer.measure(lbl, 9.8 * dp, mw - 6.0, Weight::Bold);
-            renderer.text(gl, &mut ui_batch, lbl, r.x + (mw - tw) * 0.5, r.y + ph * 0.66, 9.8 * dp, mw - 6.0, fg, Weight::Bold);
+            let tw = renderer.measure(lbl, 9.4 * dp, mw - 4.0, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, lbl, r.x + (mw - tw) * 0.5, r.y + ph * 0.66, 9.4 * dp, mw - 4.0, fg, Weight::Bold);
             if enabled {
                 self.hits.push(HitBox { rect: r, action: act });
             }
