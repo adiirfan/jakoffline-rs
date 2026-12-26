@@ -24,7 +24,7 @@ cp "$root/target/$triple/release/jak-ios" "$app/jak-ios"
 data_dir="${JAK_DATA_DIR:-$root/data}"
 cp "$data_dir/tj_offline.db" "$app/tj_offline.db"
 cp "$data_dir/jakarta.pmtiles" "$app/jakarta.pmtiles"
-# On physical iOS device, bundle CoreML ANE (Apple Neural Engine) Qwen3.5-0.8B v3 by default
+# On physical iOS device, bundle CoreML ANE (Apple Neural Engine) Qwen3.5-0.8B v4 by default
 # unless JAK_IOS_BACKEND=metal is set; Simulator uses GGUF (BLAS) since Simulator has no ANE.
 if [ "$kind" = "device" ] && [ "${JAK_IOS_BACKEND:-ane}" = "ane" ] && [ -d "$data_dir/qwen3_5_0_8b_ane/chunk_a.mlmodelc" ]; then
   cp -R "$data_dir/qwen3_5_0_8b_ane" "$app/qwen3_5_0_8b_ane"
@@ -71,8 +71,8 @@ cat > "$app/Info.plist" <<PLIST
 </dict>
 </dict>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.1</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.2.2</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>

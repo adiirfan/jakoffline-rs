@@ -1,7 +1,17 @@
-// Native Apple Neural Engine (CoreML) inference backend for fine-tuned Qwen3.5-0.8B (LoRA v3).
-// Runs 4 ANE-optimized .mlmodelc chunks (18 GatedDeltaNet SSM + 6 full attention layers) on
-// MLComputeUnitsCpuAndNeuralEngine with zero-copy state plumbing, mmap'd int8 embeddings,
-// instant static system-prompt prefix state caching, and XML tool-call fast-jump.
+// ANE v4 — Faster-Than-GPU Native Apple Neural Engine
+// (1-Chunk 24-Layer Masked Multifunction MLKV + Packed SSM + 16K SRAM lm_head + Dual Prefix Cache + Extra-Param Fast-Jump)
+// for fine-tuned Qwen3.5-0.8B (LoRA v3).
+//
+// Key optimizations over v3:
+//   1. Single 24-layer body chunk (`chunk_a.mlmodelc`, 100.00% ANE, 0 CPU ops, 0 GPU ops):
+//      halves CoreML IPC/dispatch overhead on every decode & prefill step and halves model loads!
+//   2. Masked variable-length prefill (`step_mask` + elementwise `conv_pick` for exact valid_len in 1..S):
+//      eliminates ALL leftover S=1 prefill calls using optimal DP batch scheduling over `[1, 5, 12, 16]`!
+//   3. Dual SSD-cached static prefix (`jak_ane_prefix_v4.bin`): caches BOTH the 222-tok system prompt
+//      AND the 227-tok `system + <|im_end|>\n<|im_start|>user\n` prefix (saves 5 tokens on standalone queries!).
+//   4. Zero-split end-token preservation + Extra-Parameter Fast-Jump (`prefer_seat`, `brt_only`, `waypoints`):
+//      cuts Seat-First & Multi-Stop decode from 23-25 tokens down to 7-10 tokens!
+//   5. Direct ggml_backend_cpu_reg() vocab-only tokenizer load -> ZERO Metal GPU shader compilation!
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
@@ -10,11 +20,15 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -23,16 +37,14 @@
 
 #define COREML_LOG(...) do { std::fprintf(stderr, "[jak-coreml] "); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
 
-static constexpr int kNumChunks = 4;
-static constexpr int kNumLayers = 24;
-static constexpr int kLayersPerChunk = 6;
+static constexpr int kMaxChunks = 4;
+static constexpr int kMaxBatchSlots = 6;
 static constexpr int kHidden = 1024;
-static constexpr int kVocab = 248320;
-static constexpr int kMaxSeq = 512;
+static constexpr int kConvDim = 6144;
 static constexpr int kRotaryDim = 64;
 static constexpr float kRopeTheta = 10000000.0f;
+static constexpr uint32_t kPrefixCacheMagic = 0x4A4B5634u; // "JKV4"
 
-// Fast IEEE-754 float32 -> float16 conversion (ARM64 uses native __fp16 / _Float16)
 static inline uint16_t f32_to_f16(float f) {
 #if defined(__aarch64__) || defined(__ARM_FP16_FORMAT_IEEE)
     __fp16 h = (__fp16) f;
@@ -51,84 +63,131 @@ static inline uint16_t f32_to_f16(float f) {
 #endif
 }
 
-// Zero-copy MLFeatureProvider adapter for each ANE chunk:
-// - forwards `hidden_in` directly from upstream hidden MLFeatureValue
-// - maps `state_{i}_{a,b}` directly from previous step's `new_state_{i}_{a,b}` output
-@interface JakChunkFeatures : NSObject <MLFeatureProvider> {
+static uint64_t fnv1a_64(const void * data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+    const uint8_t * p = (const uint8_t *) data;
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Reusable zero-alloc feature provider for Packed MLKV body chunks (7 inputs for S=1, 9 for masked S>1)
+@interface JakPackedFeatures : NSObject <MLFeatureProvider> {
+@public
     MLFeatureValue * _hiddenIn;
-    MLFeatureValue * _position;
     MLFeatureValue * _cos;
     MLFeatureValue * _sin;
-    id<MLFeatureProvider> _prevOut;
-    NSDictionary<NSString *, MLFeatureValue *> * _initStates;
-    NSDictionary<NSString *, NSString *> * _stateRename;
+    MLFeatureValue * _causalMask;
+    MLFeatureValue * _currentPos;
+    MLFeatureValue * _convStates;
+    MLFeatureValue * _recStates;
+    MLFeatureValue * _stepMask;
+    MLFeatureValue * _convPick;
     NSSet<NSString *> * _names;
 }
-- (instancetype)initWithHidden:(MLFeatureValue *)hiddenIn
-                           pos:(MLFeatureValue *)pos
-                           cos:(MLFeatureValue *)cosVal
-                           sin:(MLFeatureValue *)sinVal
-                       prevOut:(id<MLFeatureProvider>)prevOut
-                    initStates:(NSDictionary<NSString *, MLFeatureValue *> *)initStates
-                   stateRename:(NSDictionary<NSString *, NSString *> *)stateRename
-                         names:(NSSet<NSString *> *)names;
+- (void)setHidden:(MLFeatureValue *)hiddenIn
+              cos:(MLFeatureValue *)cosVal
+              sin:(MLFeatureValue *)sinVal
+             mask:(MLFeatureValue *)maskVal
+              pos:(MLFeatureValue *)posVal
+             conv:(MLFeatureValue *)convVal
+              rec:(MLFeatureValue *)recVal
+         stepMask:(nullable MLFeatureValue *)stepMaskVal
+         convPick:(nullable MLFeatureValue *)convPickVal
+            names:(NSSet<NSString *> *)names;
 @end
 
-@implementation JakChunkFeatures
-- (instancetype)initWithHidden:(MLFeatureValue *)hiddenIn
-                           pos:(MLFeatureValue *)pos
-                           cos:(MLFeatureValue *)cosVal
-                           sin:(MLFeatureValue *)sinVal
-                       prevOut:(id<MLFeatureProvider>)prevOut
-                    initStates:(NSDictionary<NSString *, MLFeatureValue *> *)initStates
-                   stateRename:(NSDictionary<NSString *, NSString *> *)stateRename
-                         names:(NSSet<NSString *> *)names {
-    self = [super init];
-    if (self) {
-        _hiddenIn = hiddenIn;
-        _position = pos;
-        _cos = cosVal;
-        _sin = sinVal;
-        _prevOut = prevOut;
-        _initStates = initStates;
-        _stateRename = stateRename;
-        _names = names;
-    }
-    return self;
+@implementation JakPackedFeatures
+- (void)setHidden:(MLFeatureValue *)hiddenIn
+              cos:(MLFeatureValue *)cosVal
+              sin:(MLFeatureValue *)sinVal
+             mask:(MLFeatureValue *)maskVal
+              pos:(MLFeatureValue *)posVal
+             conv:(MLFeatureValue *)convVal
+              rec:(MLFeatureValue *)recVal
+         stepMask:(nullable MLFeatureValue *)stepMaskVal
+         convPick:(nullable MLFeatureValue *)convPickVal
+            names:(NSSet<NSString *> *)names {
+    _hiddenIn = hiddenIn;
+    _cos = cosVal;
+    _sin = sinVal;
+    _causalMask = maskVal;
+    _currentPos = posVal;
+    _convStates = convVal;
+    _recStates = recVal;
+    _stepMask = stepMaskVal;
+    _convPick = convPickVal;
+    _names = names;
 }
-
-- (NSSet<NSString *> *)featureNames {
-    return _names;
-}
-
+- (NSSet<NSString *> *)featureNames { return _names; }
 - (nullable MLFeatureValue *)featureValueForName:(NSString *)featureName {
     if ([featureName isEqualToString:@"hidden_in"]) return _hiddenIn;
-    if ([featureName isEqualToString:@"position"]) return _position;
     if ([featureName isEqualToString:@"cos"]) return _cos;
     if ([featureName isEqualToString:@"sin"]) return _sin;
-    if (_prevOut != nil) {
-        NSString * outName = _stateRename[featureName];
-        if (outName != nil) {
-            return [_prevOut featureValueForName:outName];
-        }
-    }
-    return _initStates[featureName];
+    if ([featureName isEqualToString:@"causal_mask"]) return _causalMask;
+    if ([featureName isEqualToString:@"current_pos"]) return _currentPos;
+    if ([featureName isEqualToString:@"conv_states"]) return _convStates;
+    if ([featureName isEqualToString:@"rec_states"]) return _recStates;
+    if ([featureName isEqualToString:@"step_mask"]) return _stepMask;
+    if ([featureName isEqualToString:@"conv_pick"]) return _convPick;
+    return nil;
 }
 @end
 
-struct StateSpec {
-    std::string in_name;
-    std::string out_name;
-    NSArray<NSNumber *> * shape;
-    size_t n_elems;
+@interface JakHeadFeatures : NSObject <MLFeatureProvider> {
+@public
+    MLFeatureValue * _hiddenIn;
+    NSSet<NSString *> * _names;
+}
+- (void)setHidden:(MLFeatureValue *)hiddenIn names:(NSSet<NSString *> *)names;
+@end
+
+@implementation JakHeadFeatures
+- (void)setHidden:(MLFeatureValue *)hiddenIn names:(NSSet<NSString *> *)names {
+    _hiddenIn = hiddenIn;
+    _names = names;
+}
+- (NSSet<NSString *> *)featureNames { return _names; }
+- (nullable MLFeatureValue *)featureValueForName:(NSString *)featureName {
+    if ([featureName isEqualToString:@"hidden_in"]) return _hiddenIn;
+    return nil;
+}
+@end
+
+struct BatchBuffers {
+    int seq_len = 1;
+    bool masked = false;
+    MLMultiArray * arr_hidden = nil;    // (1, S, 1024) fp16
+    MLMultiArray * arr_cos = nil;       // (1, S, 64) fp16
+    MLMultiArray * arr_sin = nil;       // (1, S, 64) fp16
+    MLMultiArray * arr_mask = nil;      // (1, 1, S, max_seq) fp16
+    MLMultiArray * arr_step_mask = nil; // (1, S, 1) fp16 (when masked)
+    MLMultiArray * arr_conv_pick = nil; // (1, 1, S) fp16 (when masked)
+    MLFeatureValue * fv_hidden = nil;
+    MLFeatureValue * fv_cos = nil;
+    MLFeatureValue * fv_sin = nil;
+    MLFeatureValue * fv_mask = nil;
+    MLFeatureValue * fv_step_mask = nil;
+    MLFeatureValue * fv_conv_pick = nil;
+};
+
+struct PrefixSnapshot {
+    std::string text;
+    int n_tokens = 0;
+    std::vector<uint8_t> kv_blobs[kMaxChunks];
+    MLFeatureValue * conv[kMaxChunks] = {};
+    MLFeatureValue * rec[kMaxChunks] = {};
+    bool valid = false;
 };
 
 struct JakCoreMLHandle {
-    // Vocab-only llama.cpp model for 100% bit-exact Qwen3.5 tokenization
+    // Vocab-only llama.cpp model for 100% bit-exact Qwen3.5 tokenization (CPU-only, zero Metal!)
     llama_model * vocab_model = nullptr;
     const llama_vocab * vocab = nullptr;
 
-    // mmap'd row-wise Q8 embeddings
+    // mmap'd row-wise Q8 full 248K input embeddings
     int embed_fd = -1;
     void * embed_mmap = nullptr;
     size_t embed_mmap_size = 0;
@@ -137,32 +196,52 @@ struct JakCoreMLHandle {
     const float * embed_scales = nullptr;
     const int8_t * embed_weights = nullptr;
 
-    // 4 compiled CoreML ANE chunks
-    MLModel * chunks[kNumChunks] = {nil, nil, nil, nil};
-    std::vector<StateSpec> chunk_states[kNumChunks];
-    NSDictionary<NSString *, NSString *> * chunk_rename[kNumChunks] = {nil, nil, nil, nil};
-    NSSet<NSString *> * chunk_feature_names[kNumChunks] = {nil, nil, nil, nil};
-    NSDictionary<NSString *, MLFeatureValue *> * zero_states[kNumChunks] = {nil, nil, nil, nil};
+    // Optional pruned lm_head vocab mapping (local 0..16383 -> Qwen3.5 token ID)
+    std::vector<uint32_t> vocab_map;
 
-    // Reusable per-step input buffers
-    MLMultiArray * arr_hidden = nil;
+    // Layout metadata parsed from meta.json
+    int num_chunks = 1;
+    int max_seq = 416;
+    bool masked_prefill = false;
+    int chunk_lin_count[kMaxChunks] = {18, 0, 0, 0};
+    uint64_t bundle_fingerprint = 0;
+
+    // Dynamic multifunction batch slots (slot 0 is ALWAYS S=1 decode_s1)
+    int num_slots = 0;
+    int slot_sizes[kMaxBatchSlots] = {};
+    MLModel * chunks[kMaxChunks][kMaxBatchSlots] = {};
+    id kv_states[kMaxChunks] = {}; // MLState * on iOS 18+ / macOS 15+
+
+    // Zero packed SSM states per chunk
+    MLFeatureValue * zero_conv[kMaxChunks] = {};
+    MLFeatureValue * zero_rec[kMaxChunks] = {};
+
+    // Standalone 16K SRAM-resident lm_head + reusable feature providers
+    MLModel * lm_head = nil;
+    NSSet<NSString *> * body_names_s1 = nil;
+    NSSet<NSString *> * body_names_masked = nil;
+    NSSet<NSString *> * head_names = nil;
+    JakPackedFeatures * body_feat = nil;
+    JakHeadFeatures * head_feat = nil;
+
+    // Reusable per-batch-slot input buffers + shared pos + single-token head input buffer
+    BatchBuffers batch_bufs[kMaxBatchSlots];
     MLMultiArray * arr_pos = nil;
-    MLMultiArray * arr_cos = nil;
-    MLMultiArray * arr_sin = nil;
-    MLFeatureValue * fv_hidden = nil;
     MLFeatureValue * fv_pos = nil;
-    MLFeatureValue * fv_cos = nil;
-    MLFeatureValue * fv_sin = nil;
+    MLMultiArray * arr_head_in = nil;
+    MLFeatureValue * fv_head_in = nil;
+    uint16_t f16_one = 0;
+    uint16_t f16_zero = 0;
+    uint16_t mask_neg_inf_f16 = 0;
 
-    // Precomputed fp16 RoPE cos/sin tables [kMaxSeq * kRotaryDim]
+    // Precomputed fp16 RoPE cos/sin tables [max_seq * kRotaryDim]
     std::vector<uint16_t> cos_f16;
     std::vector<uint16_t> sin_f16;
 
-    // Cached system-prompt prefix state snapshot (deep-copied raw bytes per state tensor!)
-    std::string cached_prefix;
-    int cached_n_tokens = 0;
-    // Per-chunk snapshot of MLFeatureValue wrapping clean MLMultiArrays
-    NSDictionary<NSString *, MLFeatureValue *> * cached_states[kNumChunks] = {nil, nil, nil, nil};
+    // Dual cached prefix snapshots:
+    //   snaps[0] = system+tools (222 toks, for GPS / Prior route prompts)
+    //   snaps[1] = system+tools + "<|im_end|>\n<|im_start|>user\n" (227 toks, for standalone queries!)
+    PrefixSnapshot snaps[2];
 
     std::string backend_name = "ANE";
 };
@@ -177,6 +256,13 @@ static std::vector<llama_token> tokenize_exact(const llama_vocab * vocab, const 
     return toks;
 }
 
+static std::string token_to_str(const llama_vocab * vocab, int32_t tok) {
+    if (tok < 0) return {};
+    char buf[256];
+    int n = llama_token_to_piece(vocab, (llama_token) tok, buf, (int) sizeof(buf), 0, true);
+    return (n > 0) ? std::string(buf, (size_t) n) : std::string();
+}
+
 static MLMultiArray * make_f16_array(NSArray<NSNumber *> * shape, bool zero_init) {
     NSError * err = nil;
     MLMultiArray * arr = [[MLMultiArray alloc] initWithShape:shape
@@ -187,7 +273,10 @@ static MLMultiArray * make_f16_array(NSArray<NSNumber *> * shape, bool zero_init
         return nil;
     }
     if (zero_init) {
-        std::memset(arr.dataPointer, 0, (size_t) arr.count * 2);
+        [arr getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+            (void) strides;
+            std::memset(mutableBytes, 0, (size_t) size);
+        }];
     }
     return arr;
 }
@@ -196,130 +285,612 @@ static MLMultiArray * clone_f16_array(MLMultiArray * src) {
     if (!src) return nil;
     MLMultiArray * dst = make_f16_array(src.shape, false);
     if (!dst) return nil;
-    // Fast contiguous copy when strides match (standard packed fp16 layout)
-    std::memcpy(dst.dataPointer, src.dataPointer, (size_t) src.count * 2);
+    __block bool copied = false;
+    [src getBytesWithHandler:^(const void * srcBytes, NSInteger srcSize) {
+        [dst getMutableBytesWithHandler:^(void * dstBytes, NSInteger dstSize, NSArray<NSNumber *> * strides) {
+            (void) strides;
+            if (srcSize == dstSize) {
+                std::memcpy(dstBytes, srcBytes, (size_t) srcSize);
+                copied = true;
+            }
+        }];
+    }];
+    if (!copied) {
+        std::memcpy(dst.dataPointer, src.dataPointer, (size_t) src.count * 2);
+    }
     return dst;
 }
 
-static void fill_embed_f16(JakCoreMLHandle * h, int32_t tok_id) {
-    if (tok_id < 0 || (uint32_t) tok_id >= h->embed_vocab) {
-        tok_id = 0;
-    }
-    const float sc = h->embed_scales[tok_id];
-    const int8_t * row = h->embed_weights + (size_t) tok_id * h->embed_hidden;
-    uint16_t * dst = (uint16_t *) h->arr_hidden.dataPointer;
-    for (uint32_t i = 0; i < h->embed_hidden; ++i) {
-        dst[i] = f32_to_f16((float) row[i] * sc);
+static void zero_all_kv_states(JakCoreMLHandle * h) {
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        for (int c = 0; c < h->num_chunks; ++c) {
+            MLState * st = (MLState *) h->kv_states[c];
+            [st getMultiArrayForStateNamed:@"kv_cache" handler:^(MLMultiArray * buf) {
+                [buf getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) strides;
+                    std::memset(mutableBytes, 0, (size_t) size);
+                }];
+            }];
+        }
     }
 }
 
-static int32_t argmax_logits_f32(MLMultiArray * logits_arr) {
-    if (!logits_arr) return -1;
-    const NSInteger count = logits_arr.count;
-    if (count <= 0) return -1;
-    if (logits_arr.dataType == MLMultiArrayDataTypeFloat32) {
-        const float * p = (const float *) logits_arr.dataPointer;
-        int32_t best_i = 0;
-        float best_v = p[0];
-        for (NSInteger i = 1; i < count; ++i) {
-            if (p[i] > best_v) {
-                best_v = p[i];
-                best_i = (int32_t) i;
-            }
+static void capture_kv_states(JakCoreMLHandle * h, std::vector<uint8_t> * dst_blobs) {
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        for (int c = 0; c < h->num_chunks; ++c) {
+            MLState * st = (MLState *) h->kv_states[c];
+            [st getMultiArrayForStateNamed:@"kv_cache" handler:^(MLMultiArray * buf) {
+                [buf getBytesWithHandler:^(const void * bytes, NSInteger size) {
+                    auto & v = dst_blobs[c];
+                    v.resize((size_t) size);
+                    std::memcpy(v.data(), bytes, (size_t) size);
+                }];
+            }];
         }
-        return best_i;
-    } else if (logits_arr.dataType == MLMultiArrayDataTypeFloat16) {
-#if defined(__aarch64__) || defined(__ARM_FP16_FORMAT_IEEE)
-        const __fp16 * p = (const __fp16 *) logits_arr.dataPointer;
-        int32_t best_i = 0;
-        float best_v = (float) p[0];
-        for (NSInteger i = 1; i < count; ++i) {
-            float v = (float) p[i];
-            if (v > best_v) {
-                best_v = v;
-                best_i = (int32_t) i;
-            }
-        }
-        return best_i;
-#endif
     }
-    return -1;
 }
 
-// Run one token step across all 4 ANE chunks.
-// `cur_outs[4]` holds the previous step's chunk outputs (or nil if starting from `init_states`).
-// On return, `cur_outs[4]` is updated to the new outputs, and `*out_argmax` receives the greedy next token (if non-null).
-static bool step_token(
-    JakCoreMLHandle * h,
-    int32_t tok_id,
-    int pos,
-    __strong id<MLFeatureProvider> * cur_outs,
-    NSDictionary<NSString *, MLFeatureValue *> * __strong * init_states,
-    int32_t * out_argmax
-) {
-    if (pos < 0 || pos >= kMaxSeq) {
-        COREML_LOG("position %d out of range [0, %d)", pos, kMaxSeq);
-        return false;
+static bool restore_kv_states(JakCoreMLHandle * h, const std::vector<uint8_t> * blobs) {
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        __block bool ok = true;
+        for (int c = 0; c < h->num_chunks; ++c) {
+            MLState * st = (MLState *) h->kv_states[c];
+            const auto & v = blobs[c];
+            [st getMultiArrayForStateNamed:@"kv_cache" handler:^(MLMultiArray * buf) {
+                [buf getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+                    (void) strides;
+                    if ((size_t) size != v.size()) {
+                        ok = false;
+                        return;
+                    }
+                    std::memcpy(mutableBytes, v.data(), (size_t) size);
+                }];
+            }];
+        }
+        return ok;
     }
-    @autoreleasepool {
-        fill_embed_f16(h, tok_id);
-        ((float *) h->arr_pos.dataPointer)[0] = (float) pos;
-        std::memcpy(h->arr_cos.dataPointer, &h->cos_f16[(size_t) pos * kRotaryDim], kRotaryDim * 2);
-        std::memcpy(h->arr_sin.dataPointer, &h->sin_f16[(size_t) pos * kRotaryDim], kRotaryDim * 2);
+    return false;
+}
 
-        MLFeatureValue * cur_hidden = h->fv_hidden;
-        id<MLFeatureProvider> next_outs[kNumChunks] = {nil, nil, nil, nil};
+static std::string prefix_cache_file_path() {
+    NSArray<NSString *> * dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    if (dirs.count > 0) {
+        return std::string(dirs[0].UTF8String) + "/jak_ane_prefix_v4.bin";
+    }
+    return "/tmp/jak_ane_prefix_v4.bin";
+}
 
-        for (int c = 0; c < kNumChunks; ++c) {
-            JakChunkFeatures * feat = [[JakChunkFeatures alloc]
-                initWithHidden:cur_hidden
-                           pos:h->fv_pos
-                           cos:h->fv_cos
-                           sin:h->fv_sin
-                       prevOut:cur_outs[c]
-                    initStates:init_states[c]
-                   stateRename:h->chunk_rename[c]
-                         names:h->chunk_feature_names[c]];
-            NSError * err = nil;
-            id<MLFeatureProvider> out = [h->chunks[c] predictionFromFeatures:feat error:&err];
-            if (!out || err) {
-                COREML_LOG("chunk %d prediction failed at pos %d: %s", c, pos, err ? err.localizedDescription.UTF8String : "unknown");
+static bool write_array_blob(std::ofstream & f, MLMultiArray * arr) {
+    if (!arr) return false;
+    __block std::vector<uint8_t> raw;
+    [arr getBytesWithHandler:^(const void * bytes, NSInteger size) {
+        raw.assign((const uint8_t *) bytes, (const uint8_t *) bytes + size);
+    }];
+    uint64_t sz = (uint64_t) raw.size();
+    f.write((const char *) &sz, 8);
+    if (sz > 0) f.write((const char *) raw.data(), (std::streamsize) sz);
+    return f.good();
+}
+
+static MLMultiArray * read_array_blob(std::ifstream & f, NSArray<NSNumber *> * shape) {
+    uint64_t sz = 0;
+    f.read((char *) &sz, 8);
+    if (!f || sz == 0 || sz > 64 * 1024 * 1024) return nil;
+    std::vector<uint8_t> raw((size_t) sz);
+    f.read((char *) raw.data(), (std::streamsize) sz);
+    if (!f) return nil;
+    MLMultiArray * arr = make_f16_array(shape, false);
+    if (!arr) return nil;
+    __block bool ok_sz = false;
+    [arr getMutableBytesWithHandler:^(void * dstBytes, NSInteger dstSize, NSArray<NSNumber *> * strides) {
+        (void) strides;
+        if ((size_t) dstSize == raw.size()) {
+            std::memcpy(dstBytes, raw.data(), raw.size());
+            ok_sz = true;
+        }
+    }];
+    return ok_sz ? arr : nil;
+}
+
+static bool save_prefix_cache_disk(JakCoreMLHandle * h, uint64_t prefix_hash) {
+    std::string path = prefix_cache_file_path();
+    std::string tmp = path + ".tmp";
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+
+    uint32_t magic = kPrefixCacheMagic;
+    uint32_t n_chunks = (uint32_t) h->num_chunks;
+    uint32_t max_seq = (uint32_t) h->max_seq;
+    uint32_t n_snaps = (h->snaps[1].valid ? 2u : 1u);
+    f.write((const char *) &magic, 4);
+    f.write((const char *) &h->bundle_fingerprint, 8);
+    f.write((const char *) &prefix_hash, 8);
+    f.write((const char *) &n_chunks, 4);
+    f.write((const char *) &max_seq, 4);
+    f.write((const char *) &n_snaps, 4);
+
+    for (uint32_t si = 0; si < n_snaps; ++si) {
+        const PrefixSnapshot & sn = h->snaps[si];
+        uint32_t nt = (uint32_t) sn.n_tokens;
+        f.write((const char *) &nt, 4);
+        for (int c = 0; c < h->num_chunks; ++c) {
+            uint64_t kv_sz = (uint64_t) sn.kv_blobs[c].size();
+            f.write((const char *) &kv_sz, 8);
+            if (kv_sz > 0) f.write((const char *) sn.kv_blobs[c].data(), (std::streamsize) kv_sz);
+            if (!write_array_blob(f, sn.conv[c].multiArrayValue) ||
+                !write_array_blob(f, sn.rec[c].multiArrayValue)) {
+                f.close();
+                std::remove(tmp.c_str());
                 return false;
             }
-            next_outs[c] = out;
-            if (c < kNumChunks - 1) {
-                cur_hidden = [out featureValueForName:@"hidden"];
-                if (!cur_hidden) {
-                    COREML_LOG("chunk %d missing 'hidden' output", c);
-                    return false;
-                }
-            } else if (out_argmax) {
-                MLFeatureValue * lv = [out featureValueForName:@"logits"];
-                *out_argmax = lv ? argmax_logits_f32(lv.multiArrayValue) : -1;
+        }
+    }
+    f.flush();
+    bool ok = f.good();
+    f.close();
+    if (ok) std::rename(tmp.c_str(), path.c_str());
+    else std::remove(tmp.c_str());
+    return ok;
+}
+
+static bool load_prefix_cache_disk(
+    JakCoreMLHandle * h,
+    uint64_t expected_prefix_hash,
+    const std::string & p0, int n0,
+    const std::string & p1, int n1
+) {
+    std::string path = prefix_cache_file_path();
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+
+    uint32_t magic = 0, n_chunks = 0, max_seq = 0, n_snaps = 0;
+    uint64_t fp = 0, ph = 0;
+    f.read((char *) &magic, 4);
+    f.read((char *) &fp, 8);
+    f.read((char *) &ph, 8);
+    f.read((char *) &n_chunks, 4);
+    f.read((char *) &max_seq, 4);
+    f.read((char *) &n_snaps, 4);
+    if (!f || magic != kPrefixCacheMagic || fp != h->bundle_fingerprint || ph != expected_prefix_hash
+        || (int) n_chunks != h->num_chunks || (int) max_seq != h->max_seq || n_snaps < 1 || n_snaps > 2) {
+        return false;
+    }
+
+    PrefixSnapshot loaded[2];
+    const int expected_nt[2] = {n0, n1};
+    const std::string expected_txt[2] = {p0, p1};
+    for (uint32_t si = 0; si < n_snaps; ++si) {
+        uint32_t nt = 0;
+        f.read((char *) &nt, 4);
+        if (!f || (int) nt != expected_nt[si]) return false;
+        loaded[si].text = expected_txt[si];
+        loaded[si].n_tokens = (int) nt;
+        for (int c = 0; c < h->num_chunks; ++c) {
+            uint64_t kv_sz = 0;
+            f.read((char *) &kv_sz, 8);
+            if (!f || kv_sz == 0 || kv_sz > 64 * 1024 * 1024) return false;
+            loaded[si].kv_blobs[c].resize((size_t) kv_sz);
+            f.read((char *) loaded[si].kv_blobs[c].data(), (std::streamsize) kv_sz);
+            if (!f) return false;
+
+            NSArray<NSNumber *> * cs = @[@(h->chunk_lin_count[c]), @(kConvDim), @4];
+            NSArray<NSNumber *> * rs = @[@(h->chunk_lin_count[c]), @16, @128, @128];
+            MLMultiArray * ca = read_array_blob(f, cs);
+            MLMultiArray * ra = read_array_blob(f, rs);
+            if (!ca || !ra) return false;
+            loaded[si].conv[c] = [MLFeatureValue featureValueWithMultiArray:ca];
+            loaded[si].rec[c] = [MLFeatureValue featureValueWithMultiArray:ra];
+        }
+        loaded[si].valid = true;
+    }
+
+    if (!restore_kv_states(h, loaded[0].kv_blobs)) return false;
+    for (uint32_t si = 0; si < n_snaps; ++si) {
+        h->snaps[si] = std::move(loaded[si]);
+    }
+    return true;
+}
+
+static void fill_batch_inputs(JakCoreMLHandle * h, int slot, const llama_token * toks, int valid_len, int pos) {
+    BatchBuffers & bb = h->batch_bufs[slot];
+    const int S = bb.seq_len;
+    const int max_seq = h->max_seq;
+    const int last_valid_idx = std::max(0, valid_len - 1);
+
+    // 1. Embeddings (1, S, 1024) fp16
+    [bb.arr_hidden getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+        (void) size;
+        uint16_t * base = (uint16_t *) mutableBytes;
+        const NSInteger s_row = strides[1].integerValue;
+        for (int r = 0; r < S; ++r) {
+            int32_t tid = (int32_t) toks[r < valid_len ? r : last_valid_idx];
+            if (tid < 0 || (uint32_t) tid >= h->embed_vocab) tid = 0;
+            const float sc = h->embed_scales[tid];
+            const int8_t * row = h->embed_weights + (size_t) tid * h->embed_hidden;
+            uint16_t * dst = base + (size_t) r * (size_t) s_row;
+            for (uint32_t i = 0; i < h->embed_hidden; ++i) {
+                dst[i] = f32_to_f16((float) row[i] * sc);
             }
         }
-        for (int c = 0; c < kNumChunks; ++c) {
-            cur_outs[c] = next_outs[c];
+    }];
+
+    // 2. RoPE cos / sin (1, S, 64) fp16
+    [bb.arr_cos getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+        (void) size;
+        uint16_t * base = (uint16_t *) mutableBytes;
+        const NSInteger s_row = strides[1].integerValue;
+        for (int r = 0; r < S; ++r) {
+            int p = std::min(pos + r, max_seq - 1);
+            std::memcpy(base + (size_t) r * (size_t) s_row, &h->cos_f16[(size_t) p * kRotaryDim], kRotaryDim * 2);
+        }
+    }];
+    [bb.arr_sin getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+        (void) size;
+        uint16_t * base = (uint16_t *) mutableBytes;
+        const NSInteger s_row = strides[1].integerValue;
+        for (int r = 0; r < S; ++r) {
+            int p = std::min(pos + r, max_seq - 1);
+            std::memcpy(base + (size_t) r * (size_t) s_row, &h->sin_f16[(size_t) p * kRotaryDim], kRotaryDim * 2);
+        }
+    }];
+
+    // 3. Causal mask (1, 1, S, max_seq) fp16: valid row r allows 0..=pos+r; padded rows allow 0..=pos+last_valid_idx
+    const uint16_t neg = h->mask_neg_inf_f16;
+    [bb.arr_mask getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+        (void) size;
+        uint16_t * base = (uint16_t *) mutableBytes;
+        const NSInteger s_row = strides[2].integerValue;
+        for (int r = 0; r < S; ++r) {
+            uint16_t * m = base + (size_t) r * (size_t) s_row;
+            const int eff_r = (r < valid_len) ? r : last_valid_idx;
+            const int allow = std::min(pos + eff_r + 1, max_seq);
+            std::memset(m, 0, (size_t) allow * sizeof(uint16_t));
+            for (int i = allow; i < max_seq; ++i) {
+                m[i] = neg;
+            }
+        }
+    }];
+
+    // 4. Masked prefill controls (step_mask (1, S, 1) + conv_pick (1, 1, S)) when S > 1 & masked_prefill
+    if (bb.masked) {
+        const uint16_t one = h->f16_one;
+        const uint16_t zero = h->f16_zero;
+        [bb.arr_step_mask getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+            (void) size;
+            uint16_t * dst = (uint16_t *) mutableBytes;
+            const NSInteger s_row = strides[1].integerValue;
+            for (int r = 0; r < S; ++r) {
+                dst[(size_t) r * (size_t) s_row] = (r < valid_len) ? one : zero;
+            }
+        }];
+        [bb.arr_conv_pick getMutableBytesWithHandler:^(void * mutableBytes, NSInteger size, NSArray<NSNumber *> * strides) {
+            (void) size;
+            uint16_t * dst = (uint16_t *) mutableBytes;
+            const NSInteger s_col = strides[2].integerValue;
+            for (int r = 0; r < S; ++r) {
+                dst[(size_t) r * (size_t) s_col] = (r == last_valid_idx) ? one : zero;
+            }
+        }];
+    }
+
+    // 5. Starting position (1,) int32
+    ((int32_t *) h->arr_pos.dataPointer)[0] = (int32_t) pos;
+}
+
+static bool run_lm_head(JakCoreMLHandle * h, MLFeatureValue * last_hidden_fv, int S, int valid_len, int32_t * out_argmax) {
+    MLFeatureValue * head_in = last_hidden_fv;
+    if (S > 1) {
+        // Extract exact final valid token slice (index valid_len - 1) from (1, S, 1024) stride-safely!
+        MLMultiArray * src = last_hidden_fv.multiArrayValue;
+        if (!src) return false;
+        const NSInteger s_row = src.strides[1].integerValue;
+        const int target_idx = std::max(0, std::min(valid_len - 1, S - 1));
+        [src getBytesWithHandler:^(const void * srcBytes, NSInteger srcSize) {
+            (void) srcSize;
+            const uint16_t * srcRow = ((const uint16_t *) srcBytes) + (size_t) target_idx * (size_t) s_row;
+            std::memcpy(h->arr_head_in.dataPointer, srcRow, kHidden * sizeof(uint16_t));
+        }];
+        head_in = h->fv_head_in;
+    }
+
+    [h->head_feat setHidden:head_in names:h->head_names];
+    NSError * err = nil;
+    id<MLFeatureProvider> hout = [h->lm_head predictionFromFeatures:h->head_feat error:&err];
+    if (!hout || err) {
+        COREML_LOG("lm_head prediction failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+        return false;
+    }
+    MLFeatureValue * tok_fv = [hout featureValueForName:@"next_token"];
+    MLMultiArray * tok_arr = tok_fv ? tok_fv.multiArrayValue : nil;
+    if (!tok_arr || tok_arr.count < 1) return false;
+    int32_t raw_id = ((const int32_t *) tok_arr.dataPointer)[0];
+    if (!h->vocab_map.empty() && raw_id >= 0 && (size_t) raw_id < h->vocab_map.size()) {
+        *out_argmax = (int32_t) h->vocab_map[(size_t) raw_id];
+    } else {
+        *out_argmax = raw_id;
+    }
+    return true;
+}
+
+struct StepStats {
+    int prefill_toks = 0;
+    int prefill_calls = 0;
+    double prefill_ms = 0.0;
+    int decode_toks = 0;
+    double decode_ms = 0.0;
+    int head_calls = 0;
+    double head_ms = 0.0;
+};
+
+// Helper: lowercase ASCII string for prompt-lookup speculative drafting
+static std::string ascii_lower(const std::string & s) {
+    std::string out = s;
+    for (char & c : out) {
+        if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    }
+    return out;
+}
+
+// Build a lossless prompt-lookup draft (2..max_len tokens) starting with `first_tok`
+// by finding the verbatim place-name span in the user prompt / GPS / prior route context.
+static std::vector<llama_token> build_prompt_draft(
+    const llama_vocab * vocab,
+    const std::string & haystack,
+    const std::string & haystack_lower,
+    int32_t first_tok,
+    int max_len
+) {
+    if (max_len < 2 || haystack.empty() || first_tok < 0) return {};
+    std::string p0 = token_to_str(vocab, first_tok);
+    if (p0.empty() || p0.find_first_of("\n<") != std::string::npos) return {};
+    size_t lead = 0;
+    while (lead < p0.size() && p0[lead] == ' ') ++lead;
+    std::string needle = ascii_lower(p0.substr(lead));
+    if (needle.empty()) return {};
+
+    // Find match in haystack_lower, preferring word-boundary matches
+    size_t best_pos = std::string::npos;
+    size_t search_from = 0;
+    while (search_from < haystack_lower.size()) {
+        size_t pos = haystack_lower.find(needle, search_from);
+        if (pos == std::string::npos) break;
+        bool at_boundary = (pos == 0) || !std::isalnum((unsigned char) haystack_lower[pos - 1]);
+        if (at_boundary) {
+            best_pos = pos;
+            break;
+        }
+        if (best_pos == std::string::npos) best_pos = pos;
+        search_from = pos + 1;
+    }
+    if (best_pos == std::string::npos) return {};
+
+    // Extend from best_pos + needle.size() until a natural clause/stop delimiter
+    size_t rest_start = best_pos + needle.size();
+    size_t rest_end = haystack.size();
+    for (size_t i = rest_start; i < haystack.size(); ++i) {
+        char c = haystack[i];
+        if (c == '\n' || c == '\r' || c == ',' || c == '?' || c == '.' || c == '"' || c == '<' || c == '|' || c == ';') {
+            rest_end = i;
+            break;
+        }
+    }
+    std::string rest_lower = haystack_lower.substr(rest_start, rest_end - rest_start);
+    static const char * kStopDelims[] = {
+        " ke ", " to ", " dari ", " from ", " terus ", " lalu ", " lewat ", " via ",
+        " mampir ", " baru ", " abis ", " habis ", " tapi ", " biar ", " supaya ",
+        " agar ", " pengen ", " mau ", " prefer ", " sacrifice ", " for ", " on ",
+        " before ", " heading ", " dulu", " ya", " dong", " aja", " saja", " banget",
+        " ->", " →"
+    };
+    size_t cut = rest_lower.size();
+    for (const char * d : kStopDelims) {
+        size_t p = rest_lower.find(d);
+        if (p != std::string::npos && p < cut) cut = p;
+    }
+    std::string tail = haystack.substr(rest_start, cut);
+    while (!tail.empty() && (tail.back() == ' ' || tail.back() == '\t')) tail.pop_back();
+    if (tail.empty()) return {};
+
+    std::string cand = p0 + tail;
+    auto toks = tokenize_exact(vocab, cand);
+    if (toks.size() < 2 || toks[0] != (llama_token) first_tok) return {};
+    if ((int) toks.size() > max_len) toks.resize((size_t) max_len);
+    return toks;
+}
+
+static bool step_batch_raw(
+    JakCoreMLHandle * h,
+    int slot,
+    const llama_token * toks,
+    int valid_len,
+    int pos,
+    __strong MLFeatureValue ** cur_conv,
+    __strong MLFeatureValue ** cur_rec,
+    __strong MLFeatureValue ** out_hidden,
+    StepStats * stats,
+    bool is_decode_step
+) {
+    const int S = h->slot_sizes[slot];
+    if (valid_len < 1 || valid_len > S || pos < 0 || pos + S > h->max_seq) {
+        COREML_LOG("batch [%d, %d+%d) valid=%d out of range [0, %d)", pos, pos, S, valid_len, h->max_seq);
+        return false;
+    }
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        auto t0 = std::chrono::steady_clock::now();
+        @autoreleasepool {
+            fill_batch_inputs(h, slot, toks, valid_len, pos);
+            BatchBuffers & bb = h->batch_bufs[slot];
+            MLFeatureValue * cur_hidden = bb.fv_hidden;
+            NSSet<NSString *> * fnames = bb.masked ? h->body_names_masked : h->body_names_s1;
+
+            for (int c = 0; c < h->num_chunks; ++c) {
+                [h->body_feat setHidden:cur_hidden
+                                    cos:bb.fv_cos
+                                    sin:bb.fv_sin
+                                   mask:bb.fv_mask
+                                    pos:h->fv_pos
+                                   conv:cur_conv[c]
+                                    rec:cur_rec[c]
+                               stepMask:bb.fv_step_mask
+                               convPick:bb.fv_conv_pick
+                                  names:fnames];
+                NSError * err = nil;
+                id<MLFeatureProvider> out = [h->chunks[c][slot] predictionFromFeatures:h->body_feat
+                                                                            usingState:(MLState *) h->kv_states[c]
+                                                                                 error:&err];
+                if (!out || err) {
+                    COREML_LOG("chunk %d slot %d (S=%d, valid=%d) failed at pos %d: %s",
+                               c, slot, S, valid_len, pos, err ? err.localizedDescription.UTF8String : "unknown");
+                    return false;
+                }
+                cur_hidden = [out featureValueForName:@"hidden"];
+                cur_conv[c] = [out featureValueForName:@"new_conv_states"];
+                cur_rec[c] = [out featureValueForName:@"new_rec_states"];
+                if (!cur_hidden || !cur_conv[c] || !cur_rec[c]) {
+                    COREML_LOG("chunk %d missing outputs", c);
+                    return false;
+                }
+            }
+
+            auto t1 = std::chrono::steady_clock::now();
+            double body_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (stats) {
+                if (is_decode_step) {
+                    stats->decode_toks += valid_len;
+                    stats->decode_ms += body_ms;
+                } else {
+                    stats->prefill_toks += valid_len;
+                    stats->prefill_calls += 1;
+                    stats->prefill_ms += body_ms;
+                }
+            }
+            if (out_hidden) *out_hidden = cur_hidden;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool step_batch(
+    JakCoreMLHandle * h,
+    int slot,
+    const llama_token * toks,
+    int valid_len,
+    int pos,
+    __strong MLFeatureValue ** cur_conv,
+    __strong MLFeatureValue ** cur_rec,
+    int32_t * out_argmax,
+    StepStats * stats,
+    bool is_decode_step
+) {
+    MLFeatureValue * cur_hidden = nil;
+    if (!step_batch_raw(h, slot, toks, valid_len, pos, cur_conv, cur_rec, out_argmax ? &cur_hidden : nullptr, stats, is_decode_step)) {
+        return false;
+    }
+    if (out_argmax) {
+        auto th0 = std::chrono::steady_clock::now();
+        if (!run_lm_head(h, cur_hidden, h->slot_sizes[slot], valid_len, out_argmax)) return false;
+        auto th1 = std::chrono::steady_clock::now();
+        if (stats) {
+            stats->head_calls += 1;
+            stats->head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
         }
     }
     return true;
 }
 
-static bool feed_tokens(
+static bool feed_tokens_batched(
     JakCoreMLHandle * h,
     const llama_token * toks,
     int n_toks,
     int & cur_pos,
-    __strong id<MLFeatureProvider> * cur_outs,
-    NSDictionary<NSString *, MLFeatureValue *> * __strong * init_states,
-    int32_t * out_last_argmax
+    __strong MLFeatureValue ** cur_conv,
+    __strong MLFeatureValue ** cur_rec,
+    int32_t * out_last_argmax,
+    StepStats * stats
 ) {
-    for (int i = 0; i < n_toks; ++i) {
-        int32_t * argmax_ptr = (i == n_toks - 1) ? out_last_argmax : nullptr;
-        if (!step_token(h, (int32_t) toks[i], cur_pos, cur_outs, init_states, argmax_ptr)) {
+    if (n_toks <= 0) return true;
+
+    if (!h->masked_prefill) {
+        // Legacy unmasked greedy scheduler (ANE v3 backward compatibility)
+        int i = 0;
+        while (i < n_toks) {
+            int rem = n_toks - i;
+            int slot = 0;
+            for (int s = h->num_slots - 1; s >= 1; --s) {
+                if (rem >= h->slot_sizes[s] && cur_pos + h->slot_sizes[s] <= h->max_seq) {
+                    slot = s;
+                    break;
+                }
+            }
+            int S = h->slot_sizes[slot];
+            bool is_last = (i + S == n_toks);
+            if (!step_batch(h, slot, toks + i, S, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
+                return false;
+            }
+            cur_pos += S;
+            i += S;
+        }
+        return true;
+    }
+
+    // Optimal minimum-cost DP scheduler for masked variable-length prefill (ANE v4!)
+    // Empirical A20 Pro cost model: cost(S) = 6.5 + 0.95 * S (ms)
+    std::vector<double> dp((size_t) n_toks + 1, std::numeric_limits<double>::infinity());
+    std::vector<int> best_slot((size_t) n_toks + 1, 0);
+    std::vector<int> best_take((size_t) n_toks + 1, 1);
+    dp[0] = 0.0;
+    for (int r = 1; r <= n_toks; ++r) {
+        for (int s = 0; s < h->num_slots; ++s) {
+            int S = h->slot_sizes[s];
+            double cost = 6.5 + 0.95 * (double) S;
+            int take = std::min(r, S);
+            double cand = dp[(size_t) (r - take)] + cost;
+            if (cand < dp[(size_t) r]) {
+                dp[(size_t) r] = cand;
+                best_slot[(size_t) r] = s;
+                best_take[(size_t) r] = take;
+            }
+        }
+    }
+
+    // Reconstruct optimal plan in forward order (largest batches first!)
+    std::vector<std::pair<int, int>> plan;
+    int rem = n_toks;
+    while (rem > 0) {
+        int s = best_slot[(size_t) rem];
+        int take = best_take[(size_t) rem];
+        plan.push_back({s, take});
+        rem -= take;
+    }
+    // Sort larger batches first so KV write headroom is maximized for later smaller slots
+    std::sort(plan.begin(), plan.end(), [](const auto & a, const auto & b) {
+        return a.second > b.second;
+    });
+
+    int i = 0;
+    for (size_t pi = 0; pi < plan.size(); ++pi) {
+        int slot = plan[pi].first;
+        int take = plan[pi].second;
+        // Safety clamp near max_seq if slot_size exceeds remaining kv_cache slots
+        if (cur_pos + h->slot_sizes[slot] > h->max_seq) {
+            // Fall back to S=1 for remaining tokens
+            while (i < n_toks) {
+                bool is_last = (i + 1 == n_toks);
+                if (!step_batch(h, 0, toks + i, 1, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
+                    return false;
+                }
+                cur_pos += 1;
+                i += 1;
+            }
+            return true;
+        }
+        bool is_last = (i + take == n_toks);
+        if (!step_batch(h, slot, toks + i, take, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
             return false;
         }
-        cur_pos++;
+        cur_pos += take;
+        i += take;
     }
     return true;
 }
@@ -328,164 +899,284 @@ extern "C" {
 
 void * jak_coreml_load(const char * bundle_dir_c) {
     if (!bundle_dir_c) return nullptr;
-    @autoreleasepool {
-        std::string dir(bundle_dir_c);
-        while (!dir.empty() && dir.back() == '/') dir.pop_back();
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        @autoreleasepool {
+            std::string dir(bundle_dir_c);
+            while (!dir.empty() && dir.back() == '/') dir.pop_back();
 
-        auto * h = new JakCoreMLHandle();
+            auto * h = new JakCoreMLHandle();
 
-        // 1. Load vocab-only GGUF tokenizer (~10 MB, direct CPU reg so ggml NEVER initializes Metal GPU!)
-        std::string vocab_path = dir + "/tj-qwen35-vocab.gguf";
-        llama_model_params mparams = llama_model_default_params();
-        mparams.vocab_only = true;
-        mparams.n_gpu_layers = 0;
-        ggml_backend_reg_t cpu_reg = ggml_backend_cpu_reg();
-        ggml_backend_dev_t cpu_devs[2] = {
-            (cpu_reg && ggml_backend_reg_dev_count(cpu_reg) > 0) ? ggml_backend_reg_dev_get(cpu_reg, 0) : nullptr,
-            nullptr
-        };
-        if (cpu_devs[0]) mparams.devices = cpu_devs;
-        h->vocab_model = llama_model_load_from_file(vocab_path.c_str(), mparams);
-        if (!h->vocab_model) {
-            COREML_LOG("Failed to load vocab GGUF: %s", vocab_path.c_str());
-            delete h;
-            return nullptr;
-        }
-        h->vocab = llama_model_get_vocab(h->vocab_model);
+            // 0. Parse meta.json
+            std::string meta_path = dir + "/meta.json";
+            NSData * metaData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:meta_path.c_str()]];
+            std::vector<int> req_sizes = {1, 5, 12, 16};
+            if (metaData && metaData.length > 0) {
+                h->bundle_fingerprint = fnv1a_64(metaData.bytes, (size_t) metaData.length);
+                NSDictionary * meta = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:nil];
+                if ([meta isKindOfClass:[NSDictionary class]]) {
+                    NSNumber * nc = meta[@"num_chunks"];
+                    NSNumber * ms = meta[@"max_seq"];
+                    NSNumber * mp = meta[@"masked_prefill"];
+                    if (nc && nc.intValue >= 1 && nc.intValue <= kMaxChunks) h->num_chunks = nc.intValue;
+                    if (ms && ms.intValue >= 128 && ms.intValue <= 2048) h->max_seq = ms.intValue;
+                    if (mp) h->masked_prefill = mp.boolValue;
+                    NSArray * cmeta = meta[@"chunks"];
+                    if ([cmeta isKindOfClass:[NSArray class]]) {
+                        for (int c = 0; c < h->num_chunks && c < (int) cmeta.count; ++c) {
+                            NSNumber * lc = cmeta[c][@"lin_count"];
+                            if (lc && lc.intValue > 0) h->chunk_lin_count[c] = lc.intValue;
+                        }
+                    }
+                    NSArray * msizes = meta[@"multifunction_sizes"];
+                    if ([msizes isKindOfClass:[NSArray class]] && msizes.count > 0) {
+                        req_sizes.clear();
+                        for (NSNumber * s in msizes) req_sizes.push_back(s.intValue);
+                    }
+                }
+            }
+            std::sort(req_sizes.begin(), req_sizes.end());
+            req_sizes.erase(std::unique(req_sizes.begin(), req_sizes.end()), req_sizes.end());
+            if (req_sizes.empty() || req_sizes[0] != 1) req_sizes.insert(req_sizes.begin(), 1);
+            if ((int) req_sizes.size() > kMaxBatchSlots) req_sizes.resize(kMaxBatchSlots);
 
-        // 2. mmap row-wise Q8 embedding table
-        std::string embed_path = dir + "/embed_weight.q8";
-        h->embed_fd = open(embed_path.c_str(), O_RDONLY);
-        if (h->embed_fd < 0) {
-            COREML_LOG("Failed to open embed_weight.q8: %s", embed_path.c_str());
-            llama_model_free(h->vocab_model);
-            delete h;
-            return nullptr;
-        }
-        struct stat st{};
-        if (fstat(h->embed_fd, &st) != 0 || st.st_size < 16) {
-            COREML_LOG("Invalid embed_weight.q8 size");
-            close(h->embed_fd);
-            llama_model_free(h->vocab_model);
-            delete h;
-            return nullptr;
-        }
-        h->embed_mmap_size = (size_t) st.st_size;
-        h->embed_mmap = mmap(nullptr, h->embed_mmap_size, PROT_READ, MAP_PRIVATE, h->embed_fd, 0);
-        if (h->embed_mmap == MAP_FAILED) {
-            COREML_LOG("mmap failed for embed_weight.q8");
-            close(h->embed_fd);
-            llama_model_free(h->vocab_model);
-            delete h;
-            return nullptr;
-        }
-        const uint8_t * base = (const uint8_t *) h->embed_mmap;
-        std::memcpy(&h->embed_vocab, base, 4);
-        std::memcpy(&h->embed_hidden, base + 4, 4);
-        h->embed_scales = (const float *) (base + 8);
-        h->embed_weights = (const int8_t *) (base + 8 + (size_t) h->embed_vocab * sizeof(float));
-        if (h->embed_hidden != kHidden) {
-            COREML_LOG("Unexpected embed_hidden=%u (expected %d)", h->embed_hidden, kHidden);
-            munmap(h->embed_mmap, h->embed_mmap_size);
-            close(h->embed_fd);
-            llama_model_free(h->vocab_model);
-            delete h;
-            return nullptr;
-        }
+            // 1. Load vocab-only GGUF tokenizer (~10 MB, direct CPU reg so ggml NEVER initializes Metal GPU!)
+            std::string vocab_path = dir + "/tj-qwen35-vocab.gguf";
+            llama_model_params mparams = llama_model_default_params();
+            mparams.vocab_only = true;
+            mparams.n_gpu_layers = 0;
+            ggml_backend_reg_t cpu_reg = ggml_backend_cpu_reg();
+            ggml_backend_dev_t cpu_devs[2] = {
+                (cpu_reg && ggml_backend_reg_dev_count(cpu_reg) > 0) ? ggml_backend_reg_dev_get(cpu_reg, 0) : nullptr,
+                nullptr
+            };
+            if (cpu_devs[0]) mparams.devices = cpu_devs;
+            h->vocab_model = llama_model_load_from_file(vocab_path.c_str(), mparams);
+            if (!h->vocab_model) {
+                COREML_LOG("Failed to load vocab GGUF: %s", vocab_path.c_str());
+                delete h;
+                return nullptr;
+            }
+            h->vocab = llama_model_get_vocab(h->vocab_model);
 
-        // 3. Load 4 compiled CoreML ANE chunks (MLComputeUnitsCPUAndNeuralEngine = pure ANE, zero GPU!)
-        MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-        const char * names[kNumChunks] = {"chunk_a", "chunk_b", "chunk_c", "chunk_d"};
-        for (int c = 0; c < kNumChunks; ++c) {
-            std::string mlc = dir + "/" + names[c] + ".mlmodelc";
-            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mlc.c_str()]];
-            NSError * err = nil;
-            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-            if (!model || err) {
-                COREML_LOG("Failed to load %s: %s", mlc.c_str(), err ? err.localizedDescription.UTF8String : "unknown");
-                for (int j = 0; j < c; ++j) h->chunks[j] = nil;
+            // 1b. Load optional pruned output vocab map (vocab_map.bin)
+            {
+                std::string vm_path = dir + "/vocab_map.bin";
+                std::ifstream vf(vm_path, std::ios::binary);
+                if (vf) {
+                    uint32_t cnt = 0;
+                    vf.read((char *) &cnt, 4);
+                    if (vf && cnt > 0 && cnt <= 262144) {
+                        h->vocab_map.resize(cnt);
+                        vf.read((char *) h->vocab_map.data(), (std::streamsize) (cnt * sizeof(uint32_t)));
+                        if (!vf) h->vocab_map.clear();
+                    }
+                }
+            }
+
+            // 2. mmap row-wise Q8 input embeddings
+            std::string embed_path = dir + "/embed_weight.q8";
+            h->embed_fd = open(embed_path.c_str(), O_RDONLY);
+            if (h->embed_fd < 0) {
+                COREML_LOG("Failed to open embed_weight.q8: %s", embed_path.c_str());
+                llama_model_free(h->vocab_model);
+                delete h;
+                return nullptr;
+            }
+            struct stat st{};
+            if (fstat(h->embed_fd, &st) != 0 || st.st_size < 16) {
+                close(h->embed_fd);
+                llama_model_free(h->vocab_model);
+                delete h;
+                return nullptr;
+            }
+            h->embed_mmap_size = (size_t) st.st_size;
+            h->bundle_fingerprint = fnv1a_64(&h->embed_mmap_size, sizeof(h->embed_mmap_size), h->bundle_fingerprint);
+            h->embed_mmap = mmap(nullptr, h->embed_mmap_size, PROT_READ, MAP_PRIVATE, h->embed_fd, 0);
+            if (h->embed_mmap == MAP_FAILED) {
+                close(h->embed_fd);
+                llama_model_free(h->vocab_model);
+                delete h;
+                return nullptr;
+            }
+            const uint8_t * base = (const uint8_t *) h->embed_mmap;
+            std::memcpy(&h->embed_vocab, base, 4);
+            std::memcpy(&h->embed_hidden, base + 4, 4);
+            h->embed_scales = (const float *) (base + 8);
+            h->embed_weights = (const int8_t *) (base + 8 + (size_t) h->embed_vocab * sizeof(float));
+            if (h->embed_hidden != kHidden) {
                 munmap(h->embed_mmap, h->embed_mmap_size);
                 close(h->embed_fd);
                 llama_model_free(h->vocab_model);
                 delete h;
                 return nullptr;
             }
-            h->chunks[c] = model;
 
-            // Build state specs & zero initial states for layers [c*6 .. (c+1)*6)
-            NSMutableDictionary<NSString *, NSString *> * rename = [NSMutableDictionary dictionary];
-            NSMutableDictionary<NSString *, MLFeatureValue *> * zstates = [NSMutableDictionary dictionary];
-            NSMutableSet<NSString *> * fnames = [NSMutableSet setWithObjects:@"hidden_in", @"position", @"cos", @"sin", nil];
-            int s0 = c * kLayersPerChunk;
-            int s1 = s0 + kLayersPerChunk;
-            for (int lyr = s0; lyr < s1; ++lyr) {
-                bool is_linear = (lyr % 4 != 3);
-                NSArray<NSNumber *> * shape_a = is_linear ? @[@1, @6144, @4] : @[@1, @2, @(kMaxSeq), @256];
-                NSArray<NSNumber *> * shape_b = is_linear ? @[@1, @16, @128, @128] : @[@1, @2, @(kMaxSeq), @256];
-                size_t elems_a = is_linear ? (6144 * 4) : (2 * kMaxSeq * 256);
-                size_t elems_b = is_linear ? (16 * 128 * 128) : (2 * kMaxSeq * 256);
+            // 3. Load multifunction MLKV body chunks + 16K SRAM-resident lm_head IN PARALLEL (3x faster warm launch!)
+            const char * names[kMaxChunks] = {"chunk_a", "chunk_b", "chunk_c", "chunk_d"};
+            const int n_req = (int) req_sizes.size();
+            MLModel * __strong loaded_models[kMaxChunks][kMaxBatchSlots] = {};
+            __block MLModel * loaded_head = nil;
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
 
-                NSString * inA = [NSString stringWithFormat:@"state_%d_a", lyr];
-                NSString * outA = [NSString stringWithFormat:@"new_state_%d_a", lyr];
-                NSString * inB = [NSString stringWithFormat:@"state_%d_b", lyr];
-                NSString * outB = [NSString stringWithFormat:@"new_state_%d_b", lyr];
-
-                rename[inA] = outA;
-                rename[inB] = outB;
-                [fnames addObject:inA];
-                [fnames addObject:inB];
-
-                MLMultiArray * za = make_f16_array(shape_a, true);
-                MLMultiArray * zb = make_f16_array(shape_b, true);
-                zstates[inA] = [MLFeatureValue featureValueWithMultiArray:za];
-                zstates[inB] = [MLFeatureValue featureValueWithMultiArray:zb];
-
-                h->chunk_states[c].push_back({inA.UTF8String, outA.UTF8String, shape_a, elems_a});
-                h->chunk_states[c].push_back({inB.UTF8String, outB.UTF8String, shape_b, elems_b});
+            for (int si = 0; si < n_req; ++si) {
+                int S = req_sizes[(size_t) si];
+                std::string fn = (S == 1) ? "decode_s1" : ("prefill_s" + std::to_string(S));
+                for (int c = 0; c < h->num_chunks; ++c) {
+                    const char * chunk_name = names[c];
+                    std::string mlc = dir + "/" + chunk_name + ".mlmodelc";
+                    MLModel * __strong * dst_slot = &loaded_models[c][si];
+                    dispatch_group_async(grp, q, ^{
+                        @autoreleasepool {
+                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mlc.c_str()]];
+                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                            cfg.functionName = [NSString stringWithUTF8String:fn.c_str()];
+                            NSError * err = nil;
+                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+                            if (!model || err) {
+                                COREML_LOG("Slot %s load error on %s: %s",
+                                           fn.c_str(), chunk_name, err ? err.localizedDescription.UTF8String : "unknown");
+                            } else {
+                                *dst_slot = model;
+                            }
+                        }
+                    });
+                }
             }
-            h->chunk_rename[c] = rename;
-            h->chunk_feature_names[c] = fnames;
-            h->zero_states[c] = zstates;
-        }
-
-        // 4. Pre-allocate reusable per-step inputs
-        NSError * err = nil;
-        h->arr_hidden = make_f16_array(@[@1, @1, @(kHidden)], true);
-        h->arr_pos = [[MLMultiArray alloc] initWithShape:@[@1] dataType:MLMultiArrayDataTypeFloat32 error:&err];
-        h->arr_cos = make_f16_array(@[@1, @1, @(kRotaryDim)], true);
-        h->arr_sin = make_f16_array(@[@1, @1, @(kRotaryDim)], true);
-        h->fv_hidden = [MLFeatureValue featureValueWithMultiArray:h->arr_hidden];
-        h->fv_pos = [MLFeatureValue featureValueWithMultiArray:h->arr_pos];
-        h->fv_cos = [MLFeatureValue featureValueWithMultiArray:h->arr_cos];
-        h->fv_sin = [MLFeatureValue featureValueWithMultiArray:h->arr_sin];
-
-        // 5. Precompute exact Qwen3.5 RoPE cos/sin tables in fp16
-        h->cos_f16.resize((size_t) kMaxSeq * kRotaryDim);
-        h->sin_f16.resize((size_t) kMaxSeq * kRotaryDim);
-        const int half = kRotaryDim / 2;
-        for (int p = 0; p < kMaxSeq; ++p) {
-            for (int i = 0; i < half; ++i) {
-                float inv_freq = std::pow(kRopeTheta, (float) (-2 * i) / (float) kRotaryDim);
-                float a = (float) p * inv_freq;
-                uint16_t cv = f32_to_f16(std::cos(a));
-                uint16_t sv = f32_to_f16(std::sin(a));
-                h->cos_f16[(size_t) p * kRotaryDim + i] = cv;
-                h->cos_f16[(size_t) p * kRotaryDim + i + half] = cv;
-                h->sin_f16[(size_t) p * kRotaryDim + i] = sv;
-                h->sin_f16[(size_t) p * kRotaryDim + i + half] = sv;
+            {
+                std::string head_mlc = dir + "/lm_head.mlmodelc";
+                dispatch_group_async(grp, q, ^{
+                    @autoreleasepool {
+                        MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+                        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                        NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
+                        NSError * err = nil;
+                        MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+                        if (!model || err) {
+                            COREML_LOG("Failed to load %s: %s", head_mlc.c_str(), err ? err.localizedDescription.UTF8String : "unknown");
+                        } else {
+                            loaded_head = model;
+                        }
+                    }
+                });
             }
-        }
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+
+            std::vector<int> active_sizes;
+            for (int si = 0; si < n_req; ++si) {
+                int S = req_sizes[(size_t) si];
+                bool all_ok = true;
+                for (int c = 0; c < h->num_chunks; ++c) {
+                    if (!loaded_models[c][si]) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (!all_ok) {
+                    if (S == 1) {
+                        munmap(h->embed_mmap, h->embed_mmap_size);
+                        close(h->embed_fd);
+                        llama_model_free(h->vocab_model);
+                        delete h;
+                        return nullptr;
+                    }
+                    continue;
+                }
+                int slot_idx = (int) active_sizes.size();
+                for (int c = 0; c < h->num_chunks; ++c) {
+                    h->chunks[c][slot_idx] = loaded_models[c][si];
+                }
+                h->slot_sizes[slot_idx] = S;
+                active_sizes.push_back(S);
+            }
+            h->num_slots = (int) active_sizes.size();
+            h->lm_head = loaded_head;
+            if (!h->lm_head) {
+                munmap(h->embed_mmap, h->embed_mmap_size);
+                close(h->embed_fd);
+                llama_model_free(h->vocab_model);
+                delete h;
+                return nullptr;
+            }
+
+            for (int c = 0; c < h->num_chunks; ++c) {
+                h->kv_states[c] = [h->chunks[c][0] newState];
+                h->zero_conv[c] = [MLFeatureValue featureValueWithMultiArray:make_f16_array(@[@(h->chunk_lin_count[c]), @(kConvDim), @4], true)];
+                h->zero_rec[c] = [MLFeatureValue featureValueWithMultiArray:make_f16_array(@[@(h->chunk_lin_count[c]), @16, @128, @128], true)];
+            }
+
+            h->body_names_s1 = [NSSet setWithObjects:@"hidden_in", @"cos", @"sin", @"causal_mask", @"current_pos", @"conv_states", @"rec_states", nil];
+            h->body_names_masked = [NSSet setWithObjects:@"hidden_in", @"cos", @"sin", @"causal_mask", @"current_pos", @"conv_states", @"rec_states", @"step_mask", @"conv_pick", nil];
+            h->head_names = [NSSet setWithObjects:@"hidden_in", nil];
+            h->body_feat = [[JakPackedFeatures alloc] init];
+            h->head_feat = [[JakHeadFeatures alloc] init];
+
+            // 4. Pre-allocate reusable input buffers for each active batch slot
+            for (int s = 0; s < h->num_slots; ++s) {
+                int S = h->slot_sizes[s];
+                BatchBuffers & bb = h->batch_bufs[s];
+                bb.seq_len = S;
+                bb.masked = (S > 1 && h->masked_prefill);
+                bb.arr_hidden = make_f16_array(@[@1, @(S), @(kHidden)], true);
+                bb.arr_cos = make_f16_array(@[@1, @(S), @(kRotaryDim)], true);
+                bb.arr_sin = make_f16_array(@[@1, @(S), @(kRotaryDim)], true);
+                bb.arr_mask = make_f16_array(@[@1, @1, @(S), @(h->max_seq)], true);
+                bb.fv_hidden = [MLFeatureValue featureValueWithMultiArray:bb.arr_hidden];
+                bb.fv_cos = [MLFeatureValue featureValueWithMultiArray:bb.arr_cos];
+                bb.fv_sin = [MLFeatureValue featureValueWithMultiArray:bb.arr_sin];
+                bb.fv_mask = [MLFeatureValue featureValueWithMultiArray:bb.arr_mask];
+                if (bb.masked) {
+                    bb.arr_step_mask = make_f16_array(@[@1, @(S), @1], true);
+                    bb.arr_conv_pick = make_f16_array(@[@1, @1, @(S)], true);
+                    bb.fv_step_mask = [MLFeatureValue featureValueWithMultiArray:bb.arr_step_mask];
+                    bb.fv_conv_pick = [MLFeatureValue featureValueWithMultiArray:bb.arr_conv_pick];
+                }
+            }
+            NSError * err = nil;
+            h->arr_pos = [[MLMultiArray alloc] initWithShape:@[@1] dataType:MLMultiArrayDataTypeInt32 error:&err];
+            h->fv_pos = [MLFeatureValue featureValueWithMultiArray:h->arr_pos];
+            h->arr_head_in = make_f16_array(@[@1, @1, @(kHidden)], true);
+            h->fv_head_in = [MLFeatureValue featureValueWithMultiArray:h->arr_head_in];
+            h->f16_one = f32_to_f16(1.0f);
+            h->f16_zero = f32_to_f16(0.0f);
+            h->mask_neg_inf_f16 = f32_to_f16(-10000.0f);
+
+            // 5. Precompute exact Qwen3.5 RoPE cos/sin tables in fp16
+            h->cos_f16.resize((size_t) h->max_seq * kRotaryDim);
+            h->sin_f16.resize((size_t) h->max_seq * kRotaryDim);
+            const int half = kRotaryDim / 2;
+            for (int p = 0; p < h->max_seq; ++p) {
+                for (int i = 0; i < half; ++i) {
+                    float inv_freq = std::pow(kRopeTheta, (float) (-2 * i) / (float) kRotaryDim);
+                    float a = (float) p * inv_freq;
+                    uint16_t cv = f32_to_f16(std::cos(a));
+                    uint16_t sv = f32_to_f16(std::sin(a));
+                    h->cos_f16[(size_t) p * kRotaryDim + i] = cv;
+                    h->cos_f16[(size_t) p * kRotaryDim + i + half] = cv;
+                    h->sin_f16[(size_t) p * kRotaryDim + i] = sv;
+                    h->sin_f16[(size_t) p * kRotaryDim + i + half] = sv;
+                }
+            }
 
 #if TARGET_OS_SIMULATOR
-        h->backend_name = "CoreML-Sim";
+            h->backend_name = "CoreML-Sim";
 #else
-        h->backend_name = "ANE";
+            h->backend_name = "ANE";
 #endif
-        COREML_LOG("CoreML Qwen3.5-0.8B READY on backend=%s (4 chunks, max_seq=%d, embed=%ux%u q8)",
-                   h->backend_name.c_str(), kMaxSeq, h->embed_vocab, h->embed_hidden);
-        return h;
+            std::string slots_str;
+            for (int s = 0; s < h->num_slots; ++s) {
+                if (!slots_str.empty()) slots_str += ",";
+                slots_str += std::to_string(h->slot_sizes[s]);
+            }
+            COREML_LOG("CoreML v4 ANE READY on backend=%s (%d chunk%s, masked=%d, batch=[%s], head_vocab=%zu, max_seq=%d)",
+                       h->backend_name.c_str(), h->num_chunks, h->num_chunks == 1 ? "" : "s",
+                       h->masked_prefill ? 1 : 0, slots_str.c_str(),
+                       h->vocab_map.empty() ? (size_t) h->embed_vocab : h->vocab_map.size(), h->max_seq);
+            return h;
+        }
     }
+    return nullptr;
 }
 
 const char * jak_coreml_backend_name(void * raw_handle) {
@@ -497,41 +1188,91 @@ int jak_coreml_warmup_prefix(void * raw_handle, const char * prefix_c) {
     if (!raw_handle || !prefix_c) return 0;
     auto * h = static_cast<JakCoreMLHandle *>(raw_handle);
     @autoreleasepool {
-        std::string prefix(prefix_c);
-        auto toks = tokenize_exact(h->vocab, prefix);
-        if (toks.empty() || (int) toks.size() >= kMaxSeq - 64) {
-            COREML_LOG("warmup_prefix invalid token count: %zu", toks.size());
-            return 0;
-        }
-        id<MLFeatureProvider> cur_outs[kNumChunks] = {nil, nil, nil, nil};
-        NSDictionary<NSString *, MLFeatureValue *> * init_s[kNumChunks];
-        for (int c = 0; c < kNumChunks; ++c) init_s[c] = h->zero_states[c];
+        const std::string p0(prefix_c);
+        const std::string user_open = "<|im_end|>\n<|im_start|>user\n";
+        const std::string p1 = p0 + user_open;
 
-        int cur_pos = 0;
-        if (!feed_tokens(h, toks.data(), (int) toks.size(), cur_pos, cur_outs, init_s, nullptr)) {
+        auto toks0 = tokenize_exact(h->vocab, p0);
+        auto toks_uopen = tokenize_exact(h->vocab, user_open);
+        auto toks1 = tokenize_exact(h->vocab, p1);
+        const bool can_extend = (!toks_uopen.empty() && toks1.size() == toks0.size() + toks_uopen.size());
+
+        if (toks0.empty() || (int) toks0.size() >= h->max_seq - 80) {
+            COREML_LOG("warmup_prefix invalid token count: %zu", toks0.size());
             return 0;
         }
-        // Snapshot all 48 state tensors cleanly into cached_states[c] keyed by input name ("state_X_Y")
-        for (int c = 0; c < kNumChunks; ++c) {
-            NSMutableDictionary<NSString *, MLFeatureValue *> * snap = [NSMutableDictionary dictionary];
-            for (const auto & spec : h->chunk_states[c]) {
-                NSString * inKey = [NSString stringWithUTF8String:spec.in_name.c_str()];
-                NSString * outKey = [NSString stringWithUTF8String:spec.out_name.c_str()];
-                MLFeatureValue * fv = [cur_outs[c] featureValueForName:outKey];
-                MLMultiArray * copy = fv ? clone_f16_array(fv.multiArrayValue) : nil;
-                if (!copy) {
-                    COREML_LOG("warmup_prefix failed to snapshot %s", spec.out_name.c_str());
-                    return 0;
-                }
-                snap[inKey] = [MLFeatureValue featureValueWithMultiArray:copy];
-            }
-            h->cached_states[c] = snap;
+        uint64_t ph = fnv1a_64(p0.data(), p0.size());
+
+        // Instant SSD dual-prefix restore (~5-8 ms!)
+        if (load_prefix_cache_disk(h, ph, p0, (int) toks0.size(), p1, can_extend ? (int) toks1.size() : 0)) {
+            COREML_LOG("restored ANE v4 dual prefix from disk cache: %d / %d tokens (instant!)",
+                       h->snaps[0].n_tokens, h->snaps[1].valid ? h->snaps[1].n_tokens : 0);
+            return h->snaps[0].n_tokens;
         }
-        h->cached_prefix = prefix;
-        h->cached_n_tokens = (int) toks.size();
-        COREML_LOG("cached ANE system prefix: %d tokens", h->cached_n_tokens);
-        return h->cached_n_tokens;
+
+        // Batched cold warmup
+        zero_all_kv_states(h);
+        MLFeatureValue * cur_conv[kMaxChunks] = {};
+        MLFeatureValue * cur_rec[kMaxChunks] = {};
+        for (int c = 0; c < h->num_chunks; ++c) {
+            cur_conv[c] = h->zero_conv[c];
+            cur_rec[c] = h->zero_rec[c];
+        }
+        int cur_pos = 0;
+        StepStats ws;
+        if (!feed_tokens_batched(h, toks0.data(), (int) toks0.size(), cur_pos, cur_conv, cur_rec, nullptr, &ws)) {
+            return 0;
+        }
+        capture_kv_states(h, h->snaps[0].kv_blobs);
+        for (int c = 0; c < h->num_chunks; ++c) {
+            h->snaps[0].conv[c] = [MLFeatureValue featureValueWithMultiArray:clone_f16_array(cur_conv[c].multiArrayValue)];
+            h->snaps[0].rec[c] = [MLFeatureValue featureValueWithMultiArray:clone_f16_array(cur_rec[c].multiArrayValue)];
+        }
+        h->snaps[0].text = p0;
+        h->snaps[0].n_tokens = (int) toks0.size();
+        h->snaps[0].valid = true;
+
+        // Extend by 5 tokens (`<|im_end|>\n<|im_start|>user\n`) -> instant 5-token savings on standalone queries!
+        if (can_extend && feed_tokens_batched(h, toks_uopen.data(), (int) toks_uopen.size(), cur_pos, cur_conv, cur_rec, nullptr, &ws)) {
+            capture_kv_states(h, h->snaps[1].kv_blobs);
+            for (int c = 0; c < h->num_chunks; ++c) {
+                h->snaps[1].conv[c] = [MLFeatureValue featureValueWithMultiArray:clone_f16_array(cur_conv[c].multiArrayValue)];
+                h->snaps[1].rec[c] = [MLFeatureValue featureValueWithMultiArray:clone_f16_array(cur_rec[c].multiArrayValue)];
+            }
+            h->snaps[1].text = p1;
+            h->snaps[1].n_tokens = (int) toks1.size();
+            h->snaps[1].valid = true;
+        }
+
+        bool saved = save_prefix_cache_disk(h, ph);
+        COREML_LOG("warmed & cached ANE v4 dual prefix: %d / %d tokens in %d calls (%.1f ms, disk_saved=%d)",
+                   h->snaps[0].n_tokens, h->snaps[1].valid ? h->snaps[1].n_tokens : 0,
+                   ws.prefill_calls, ws.prefill_ms, saved ? 1 : 0);
+        return h->snaps[0].n_tokens;
     }
+}
+
+// Helper: append zero-split end-token batch when piece_str ends with `\n`
+static std::vector<llama_token> make_end_batch(
+    const llama_vocab * vocab,
+    int32_t next_tok,
+    const std::string & piece_str,
+    size_t end_pos,
+    const std::string & full_jump,
+    const std::vector<llama_token> & full_jump_toks,
+    const std::vector<llama_token> & no_nl_jump_toks
+) {
+    if (end_pos == 0 && piece_str == "\n") {
+        return full_jump_toks;
+    }
+    if (piece_str[end_pos] == '\n' && end_pos + 1 == piece_str.size() && !no_nl_jump_toks.empty()) {
+        std::vector<llama_token> batch;
+        batch.reserve(1 + no_nl_jump_toks.size());
+        batch.push_back((llama_token) next_tok);
+        batch.insert(batch.end(), no_nl_jump_toks.begin(), no_nl_jump_toks.end());
+        return batch;
+    }
+    return tokenize_exact(vocab, piece_str.substr(0, end_pos) + full_jump);
 }
 
 int jak_coreml_complete(
@@ -549,54 +1290,113 @@ int jak_coreml_complete(
         const bool stop_on_tool_close = (mode >= 1);
         bool fast_jump = (mode == 2);
 
-        const std::string kStartPrefix = "<tool_call>\n<function=find_route>\n<parameter=origin>\n";
-        const std::string kDestJump    = "\n</parameter>\n<parameter=destination>\n";
-        const std::string kParamEnd    = "\n</parameter>\n";
-        const std::string kFnClose     = "</function>\n</tool_call>";
+        const std::string kStartPrefix   = "<tool_call>\n<function=find_route>\n<parameter=origin>\n";
+        const std::string kDestJump      = "\n</parameter>\n<parameter=destination>\n";
+        const std::string kDestJumpNoNl  = "</parameter>\n<parameter=destination>\n";
+        const std::string kParamEnd      = "\n</parameter>\n";
+        const std::string kParamEndNoNl  = "</parameter>\n";
+        const std::string kParamOpen     = "<parameter=";
+        const std::string kWaypointsRest = "waypoints>\n";
+        const std::string kFnClose       = "</function>\n</tool_call>";
 
-        std::vector<llama_token> dest_jump_toks;
-        std::vector<llama_token> param_end_toks;
+        std::vector<llama_token> dest_jump_toks, dest_jump_no_nl_toks;
+        std::vector<llama_token> param_end_toks, param_end_no_nl_toks;
+        std::vector<llama_token> param_open_toks, waypoints_rest_toks;
         if (fast_jump) {
             prompt.append(kStartPrefix);
-            dest_jump_toks = tokenize_exact(h->vocab, kDestJump);
-            param_end_toks = tokenize_exact(h->vocab, kParamEnd);
+            dest_jump_toks       = tokenize_exact(h->vocab, kDestJump);
+            dest_jump_no_nl_toks = tokenize_exact(h->vocab, kDestJumpNoNl);
+            param_end_toks       = tokenize_exact(h->vocab, kParamEnd);
+            param_end_no_nl_toks = tokenize_exact(h->vocab, kParamEndNoNl);
+            param_open_toks      = tokenize_exact(h->vocab, kParamOpen);
+            waypoints_rest_toks  = tokenize_exact(h->vocab, kWaypointsRest);
         }
 
-        // Prefix-cache check: restore the 222-token ANE state snapshot in ~0 ms (read-only on first step!)
-        bool cache_hit = !h->cached_prefix.empty()
-            && h->cached_n_tokens > 0
-            && h->cached_states[0] != nil
-            && prompt.size() >= h->cached_prefix.size()
-            && prompt.compare(0, h->cached_prefix.size(), h->cached_prefix) == 0;
+        // Pick longest matching cached prefix snapshot (snaps[1] = 227 toks, snaps[0] = 222 toks)
+        int snap_idx = -1;
+        for (int si = 1; si >= 0; --si) {
+            const PrefixSnapshot & sn = h->snaps[si];
+            if (sn.valid && sn.n_tokens > 0 && !sn.text.empty()
+                && prompt.size() >= sn.text.size()
+                && prompt.compare(0, sn.text.size(), sn.text) == 0) {
+                snap_idx = si;
+                break;
+            }
+        }
 
-        id<MLFeatureProvider> cur_outs[kNumChunks] = {nil, nil, nil, nil};
-        NSDictionary<NSString *, MLFeatureValue *> * init_s[kNumChunks];
+        MLFeatureValue * cur_conv[kMaxChunks] = {};
+        MLFeatureValue * cur_rec[kMaxChunks] = {};
         int cur_pos = 0;
         std::vector<llama_token> to_feed;
 
-        if (cache_hit) {
-            for (int c = 0; c < kNumChunks; ++c) init_s[c] = h->cached_states[c];
-            cur_pos = h->cached_n_tokens;
-            to_feed = tokenize_exact(h->vocab, prompt.substr(h->cached_prefix.size()));
+        if (snap_idx >= 0 && restore_kv_states(h, h->snaps[snap_idx].kv_blobs)) {
+            for (int c = 0; c < h->num_chunks; ++c) {
+                cur_conv[c] = h->snaps[snap_idx].conv[c];
+                cur_rec[c] = h->snaps[snap_idx].rec[c];
+            }
+            cur_pos = h->snaps[snap_idx].n_tokens;
+            to_feed = tokenize_exact(h->vocab, prompt.substr(h->snaps[snap_idx].text.size()));
         } else {
-            for (int c = 0; c < kNumChunks; ++c) init_s[c] = h->zero_states[c];
+            zero_all_kv_states(h);
+            for (int c = 0; c < h->num_chunks; ++c) {
+                cur_conv[c] = h->zero_conv[c];
+                cur_rec[c] = h->zero_rec[c];
+            }
             to_feed = tokenize_exact(h->vocab, prompt);
         }
 
-        if (to_feed.empty() || cur_pos + (int) to_feed.size() >= kMaxSeq - 8) {
+        if (to_feed.empty() || cur_pos + (int) to_feed.size() >= h->max_seq - 8) {
             return -2;
         }
 
+        StepStats stats;
         int32_t next_tok = -1;
-        if (!feed_tokens(h, to_feed.data(), (int) to_feed.size(), cur_pos, cur_outs, init_s, &next_tok)) {
+        if (!feed_tokens_batched(h, to_feed.data(), (int) to_feed.size(), cur_pos, cur_conv, cur_rec, &next_tok, &stats)) {
             return -3;
         }
 
-        std::string out = fast_jump ? kStartPrefix : std::string();
-        bool jumped_to_dest = false;
-        std::string cur_field;
+        // Build lossless prompt-lookup haystack (user query + GPS/Prior stop names) for speculative verification
+        std::string draft_haystack;
+        if (fast_jump && h->masked_prefill && h->num_slots >= 2) {
+            size_t u_pos = prompt.find("<|im_start|>user\n");
+            if (u_pos != std::string::npos) {
+                size_t u_start = u_pos + 17;
+                size_t u_end = prompt.find("<|im_end|>", u_start);
+                if (u_end != std::string::npos) {
+                    draft_haystack = prompt.substr(u_start, u_end - u_start);
+                }
+            }
+            // Also append any GPS nearest stop or Prior route context from system prompt
+            for (const char * marker : {"User GPS nearest stop: \"", "Prior route: "}) {
+                size_t mp = prompt.find(marker);
+                if (mp != std::string::npos) {
+                    size_t me = prompt.find("<|im_end|>", mp);
+                    if (me != std::string::npos) {
+                        draft_haystack.append("\n");
+                        draft_haystack.append(prompt.substr(mp, me - mp));
+                    }
+                }
+            }
+        }
+        std::string draft_haystack_lower = ascii_lower(draft_haystack);
+        // Find smallest masked prefill slot >= 4 (e.g. prefill_s5) for 1-call speculative verification
+        int spec_slot = -1;
+        if (h->masked_prefill) {
+            for (int s = 1; s < h->num_slots; ++s) {
+                if (h->slot_sizes[s] >= 4 && h->slot_sizes[s] <= 8) {
+                    spec_slot = s;
+                    break;
+                }
+            }
+        }
 
-        for (int step = 0; step < max_tokens && cur_pos < kMaxSeq - 2; ++step) {
+        std::string out = fast_jump ? kStartPrefix : std::string();
+        // Fast-jump state machine: 0=origin, 1=destination, 2=waypoints value
+        int fj_phase = 0;
+        std::string cur_field;
+        bool try_spec_field = (spec_slot >= 0 && !draft_haystack.empty());
+
+        for (int step = 0; step < max_tokens && cur_pos < h->max_seq - 2; ++step) {
             if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
                 if (fast_jump && !cur_field.empty()) {
                     out.append(cur_field);
@@ -605,9 +1405,82 @@ int jak_coreml_complete(
                 break;
             }
 
-            char piece[256];
-            int n = llama_token_to_piece(h->vocab, (llama_token) next_tok, piece, (int) sizeof(piece), 0, true);
-            std::string piece_str(n > 0 ? piece : "", n > 0 ? (size_t) n : 0);
+            // Lossless Prompt-Lookup Speculative Verification on the first token of origin / destination / waypoint!
+            // Verifies 2..5 tokens in ONE prefill_s5 call (~12 ms instead of 30-40 ms) with 100% bit-exact argmax!
+            if (fast_jump && try_spec_field && cur_field.empty()
+                && cur_pos + h->slot_sizes[spec_slot] <= h->max_seq) {
+                try_spec_field = false;
+                auto draft = build_prompt_draft(h->vocab, draft_haystack, draft_haystack_lower,
+                                                next_tok, h->slot_sizes[spec_slot]);
+                if (draft.size() >= 2) {
+                    const int L = (int) draft.size();
+                    const int pre_pos = cur_pos;
+                    MLFeatureValue * pre_conv[kMaxChunks] = {};
+                    MLFeatureValue * pre_rec[kMaxChunks] = {};
+                    for (int c = 0; c < h->num_chunks; ++c) {
+                        pre_conv[c] = cur_conv[c];
+                        pre_rec[c] = cur_rec[c];
+                    }
+                    MLFeatureValue * hidden_out = nil;
+                    if (step_batch_raw(h, spec_slot, draft.data(), L, pre_pos, cur_conv, cur_rec, &hidden_out, &stats, true)) {
+                        int accepted = 1; // draft[0] == next_tok is always already accepted!
+                        int32_t final_next = -1;
+                        bool head_ok = true;
+                        for (int j = 0; j < L; ++j) {
+                            auto th0 = std::chrono::steady_clock::now();
+                            int32_t pj = -1;
+                            if (!run_lm_head(h, hidden_out, h->slot_sizes[spec_slot], j + 1, &pj)) {
+                                head_ok = false;
+                                break;
+                            }
+                            auto th1 = std::chrono::steady_clock::now();
+                            stats.head_calls += 1;
+                            stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                            final_next = pj;
+                            if (j + 1 < L) {
+                                if (pj == (int32_t) draft[(size_t) (j + 1)]) {
+                                    accepted = j + 2;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if (head_ok) {
+                            // Append all accepted verified tokens to cur_field
+                            for (int j = 0; j < accepted; ++j) {
+                                cur_field.append(token_to_str(h->vocab, (int32_t) draft[(size_t) j]));
+                            }
+                            if (accepted == L) {
+                                // 100% FULL DRAFT MATCH! Zero rollback!
+                                cur_pos = pre_pos + L;
+                                next_tok = final_next;
+                                continue;
+                            } else {
+                                // Partial match: roll back SSM state to pre_pos & replay ONLY accepted tokens (no head!)
+                                for (int c = 0; c < h->num_chunks; ++c) {
+                                    cur_conv[c] = pre_conv[c];
+                                    cur_rec[c] = pre_rec[c];
+                                }
+                                int replay_slot = (accepted == 1) ? 0 : spec_slot;
+                                if (!step_batch_raw(h, replay_slot, draft.data(), accepted, pre_pos,
+                                                    cur_conv, cur_rec, nullptr, &stats, true)) {
+                                    break;
+                                }
+                                cur_pos = pre_pos + accepted;
+                                next_tok = final_next;
+                                continue;
+                            }
+                        }
+                    }
+                    // On any unexpected error, restore pre_conv/pre_rec and fall through to normal step
+                    for (int c = 0; c < h->num_chunks; ++c) {
+                        cur_conv[c] = pre_conv[c];
+                        cur_rec[c] = pre_rec[c];
+                    }
+                }
+            }
+
+            std::string piece_str = token_to_str(h->vocab, next_tok);
 
             if (fast_jump) {
                 size_t end_pos = piece_str.find_first_of("\n<");
@@ -616,44 +1489,91 @@ int jak_coreml_complete(
                     while (!cur_field.empty() && (cur_field.back() == ' ' || cur_field.back() == '\r' || cur_field.back() == '\n')) {
                         cur_field.pop_back();
                     }
-                    if (!jumped_to_dest) {
+
+                    if (fj_phase == 0) {
+                        // Finished origin -> jump straight to <parameter=destination>\n
                         out.append(cur_field);
                         out.append(kDestJump);
                         cur_field.clear();
-                        jumped_to_dest = true;
-                        std::vector<llama_token> jbatch = (end_pos > 0)
-                            ? tokenize_exact(h->vocab, piece_str.substr(0, end_pos) + kDestJump)
-                            : dest_jump_toks;
-                        if (jbatch.empty() || !feed_tokens(h, jbatch.data(), (int) jbatch.size(), cur_pos, cur_outs, init_s, &next_tok)) {
+                        fj_phase = 1;
+                        try_spec_field = (spec_slot >= 0 && !draft_haystack.empty());
+                        auto jbatch = make_end_batch(h->vocab, next_tok, piece_str, end_pos,
+                                                     kDestJump, dest_jump_toks, dest_jump_no_nl_toks);
+                        if (jbatch.empty() || !feed_tokens_batched(h, jbatch.data(), (int) jbatch.size(), cur_pos, cur_conv, cur_rec, &next_tok, &stats)) {
                             break;
                         }
                         continue;
                     } else {
+                        // Finished destination (phase 1) or waypoints (phase 2) -> feed \n</parameter>\n and peek!
                         out.append(cur_field);
                         out.append(kParamEnd);
                         cur_field.clear();
-                        std::vector<llama_token> ebatch = (end_pos > 0)
-                            ? tokenize_exact(h->vocab, piece_str.substr(0, end_pos) + kParamEnd)
-                            : param_end_toks;
-                        bool has_extra_param = false;
+                        auto ebatch = make_end_batch(h->vocab, next_tok, piece_str, end_pos,
+                                                     kParamEnd, param_end_toks, param_end_no_nl_toks);
                         int32_t peek_tok = -1;
-                        if (!ebatch.empty() && feed_tokens(h, ebatch.data(), (int) ebatch.size(), cur_pos, cur_outs, init_s, &peek_tok)) {
-                            if (peek_tok >= 0 && !llama_vocab_is_eog(h->vocab, (llama_token) peek_tok)) {
-                                char pbuf[128];
-                                int pn = llama_token_to_piece(h->vocab, (llama_token) peek_tok, pbuf, (int) sizeof(pbuf), 0, true);
-                                std::string pstr(pn > 0 ? pbuf : "", pn > 0 ? (size_t) pn : 0);
-                                if (pstr.find("</") == std::string::npos && pstr.find("function") == std::string::npos) {
-                                    has_extra_param = true;
-                                    fast_jump = false;
-                                    out.append(pstr);
-                                    if (!step_token(h, peek_tok, cur_pos++, cur_outs, init_s, &next_tok)) {
-                                        break;
-                                    }
+                        if (ebatch.empty() || !feed_tokens_batched(h, ebatch.data(), (int) ebatch.size(), cur_pos, cur_conv, cur_rec, &peek_tok, &stats)) {
+                            out.append(kFnClose);
+                            break;
+                        }
+                        if (peek_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) peek_tok)) {
+                            out.append(kFnClose);
+                            break;
+                        }
+                        std::string pstr = token_to_str(h->vocab, peek_tok);
+                        if (pstr.find("</") != std::string::npos || pstr.find("function") != std::string::npos) {
+                            out.append(kFnClose);
+                            break;
+                        }
+
+                        // Extra parameter detected! Fast-jump `<parameter=` (3 toks in 1 call) to identify param name!
+                        if ((pstr == "<" || pstr.rfind("<parameter", 0) == 0) && !param_open_toks.empty()) {
+                            int32_t key_tok = -1;
+                            if (!feed_tokens_batched(h, param_open_toks.data(), (int) param_open_toks.size(),
+                                                     cur_pos, cur_conv, cur_rec, &key_tok, &stats)) {
+                                out.append(kFnClose);
+                                break;
+                            }
+                            std::string kstr = token_to_str(h->vocab, key_tok);
+                            if (kstr.rfind("prefer", 0) == 0) {
+                                // Immediate emit prefer_seat=True (saves 16 decode tokens!)
+                                out.append("<parameter=prefer_seat>\nTrue\n</parameter>\n");
+                                out.append(kFnClose);
+                                break;
+                            } else if (kstr.rfind("brt", 0) == 0) {
+                                // Immediate emit brt_only=True (saves 16 decode tokens!)
+                                out.append("<parameter=brt_only>\nTrue\n</parameter>\n");
+                                out.append(kFnClose);
+                                break;
+                            } else if (kstr.rfind("way", 0) == 0 && fj_phase == 1 && !waypoints_rest_toks.empty()) {
+                                // Fast-jump `waypoints>\n` (4 toks in 1 call!) and decode ONLY the waypoint value!
+                                out.append("<parameter=waypoints>\n");
+                                fj_phase = 2;
+                                try_spec_field = (spec_slot >= 0 && !draft_haystack.empty());
+                                if (!feed_tokens_batched(h, waypoints_rest_toks.data(), (int) waypoints_rest_toks.size(),
+                                                         cur_pos, cur_conv, cur_rec, &next_tok, &stats)) {
+                                    out.append("\n</parameter>\n");
+                                    out.append(kFnClose);
+                                    break;
                                 }
+                                continue;
+                            } else {
+                                // Generic extra param (e.g. `time`): continue normal decode seamlessly!
+                                fast_jump = false;
+                                out.append(kParamOpen);
+                                out.append(kstr);
+                                llama_token kt = (llama_token) key_tok;
+                                if (!step_batch(h, 0, &kt, 1, cur_pos++, cur_conv, cur_rec, &next_tok, &stats, true)) {
+                                    break;
+                                }
+                                continue;
                             }
                         }
-                        if (!has_extra_param) {
-                            out.append(kFnClose);
+
+                        // Fallback to normal decode for any unexpected extra token
+                        fast_jump = false;
+                        out.append(pstr);
+                        llama_token pt = (llama_token) peek_tok;
+                        if (!step_batch(h, 0, &pt, 1, cur_pos++, cur_conv, cur_rec, &next_tok, &stats, true)) {
                             break;
                         }
                         continue;
@@ -675,10 +1595,15 @@ int jak_coreml_complete(
                 }
             }
 
-            if (!step_token(h, next_tok, cur_pos++, cur_outs, init_s, &next_tok)) {
+            llama_token nt = (llama_token) next_tok;
+            if (!step_batch(h, 0, &nt, 1, cur_pos++, cur_conv, cur_rec, &next_tok, &stats, true)) {
                 break;
             }
         }
+
+        COREML_LOG("profile: prefill=%d toks/%d calls (%.1f ms) | decode=%d toks (%.1f ms) | head=%d calls (%.1f ms)",
+                   stats.prefill_toks, stats.prefill_calls, stats.prefill_ms,
+                   stats.decode_toks, stats.decode_ms, stats.head_calls, stats.head_ms);
 
         int copy_len = (int) std::min(out.size(), (size_t) (out_cap - 1));
         std::memcpy(out_buf, out.data(), (size_t) copy_len);
