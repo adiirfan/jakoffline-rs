@@ -151,7 +151,7 @@ impl LocalAssistant {
         if let Some(llm) = &self.embedded {
             format!("Qwen3.5-0.8B • {}", llm.backend_name)
         } else if !self.load_attempted
-            && self.model_path.as_ref().is_some_and(|p| p.is_file())
+            && self.model_path.as_ref().is_some_and(|p| p.exists())
             && EmbeddedLlm::compiled_in()
         {
             "Qwen3.5-0.8B • Loading".to_string()
@@ -514,6 +514,21 @@ impl LocalAssistant {
                 dest = fd;
             }
         }
+        // Guard against 4-bit ANE echoing stale prior destination on a destination-swap follow-up ("kalo ke manggarai?")
+        if is_prior_route_followup(trimmed) {
+            if let Some(ld) = &self.last_destination {
+                let ld_lbl = gps_label(ld).to_lowercase();
+                if !ld_lbl.is_empty()
+                    && dest.to_lowercase() == ld_lbl
+                    && !lower.contains(&ld_lbl)
+                {
+                    let (_, fd) = self.extract_pair(trimmed);
+                    if !fd.is_empty() && !is_placeholder_place(&fd) && fd.to_lowercase() != ld_lbl {
+                        dest = fd;
+                    }
+                }
+            }
+        }
 
         let final_orig = if orig.is_empty() {
             self.live_fallback_origin(trimmed).unwrap_or_default()
@@ -678,18 +693,22 @@ impl LocalAssistant {
         p.push_str(TOOLS_BLOCK);
         p.push_str("\n\n");
         p.push_str(SYSTEM_PROMPT);
+        let explicit_new_route = has_explicit_new_route(user_text);
         let prior_is_explicit = self.last_origin.as_deref().is_some_and(|lo| !is_gps_origin(lo));
-        let use_prior_for_prompt = self.last_destination.is_some()
+        let use_prior_for_prompt = !explicit_new_route
+            && self.last_destination.is_some()
             && prior_is_explicit
             && (self.gps_origin.is_none() || is_prior_route_followup(user_text));
         if use_prior_for_prompt {
             if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
                 p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
             }
-        } else if let Some(go) = &self.gps_origin {
-            p.push_str(&format!("\nUser GPS nearest stop: \"{}\".", gps_label(go)));
-        } else if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
-            p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
+        } else if !explicit_new_route {
+            if let Some(go) = &self.gps_origin {
+                p.push_str(&format!("\nUser GPS nearest stop: \"{}\".", gps_label(go)));
+            } else if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+                p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
+            }
         }
         p.push_str("<|im_end|>\n");
 
@@ -877,6 +896,16 @@ fn is_prior_route_followup(text: &str) -> bool {
     ]
     .iter()
     .any(|k| l.contains(k))
+}
+
+fn has_explicit_new_route(text: &str) -> bool {
+    if is_prior_route_followup(text) {
+        return false;
+    }
+    let l = format!(" {} ", text.to_lowercase());
+    let has_orig = l.contains(" dari ") || l.contains(" from ") || l.contains(" mulai ");
+    let has_dest = l.contains(" ke ") || l.contains(" to ") || l.contains(" menuju ");
+    (has_orig && has_dest) || text.contains("->") || text.contains('→')
 }
 
 fn gps_label(s: &str) -> &str {
@@ -1661,5 +1690,26 @@ mod tests {
             "Fresh implicit query should use live GPS Tanjung Duren, got: {}",
             r4c.origin
         );
+    }
+
+    #[test]
+    fn test_explicit_new_route_skips_prior_prompt() {
+        let mut a = LocalAssistant::new(None);
+        a.last_origin = Some("Tanjung Duren".to_string());
+        a.last_destination = Some("PIK 2".to_string());
+
+        // Brand-new explicit route / multi-stop must NOT leak prior route into system prompt
+        let p_multi = a.build_qwen35_tool_prompt("Mau pergi dari pik terus ke velbak terus ke manggarai");
+        assert!(!p_multi.contains("Prior route:"), "multi-stop leaked prior route:\n{p_multi}");
+
+        let p_new = a.build_qwen35_tool_prompt("dari Blok M ke Kemang");
+        assert!(!p_new.contains("Prior route:"), "new route leaked prior route:\n{p_new}");
+
+        // True follow-ups MUST still receive Prior route context
+        let p_follow = a.build_qwen35_tool_prompt("kalo ke manggarai?");
+        assert!(p_follow.contains("Prior route: origin=\"Tanjung Duren\", destination=\"PIK 2\"."), "follow-up missing prior:\n{p_follow}");
+
+        let p_seat = a.build_qwen35_tool_prompt("biar dapet duduk");
+        assert!(p_seat.contains("Prior route: origin=\"Tanjung Duren\", destination=\"PIK 2\"."), "seat follow-up missing prior:\n{p_seat}");
     }
 }

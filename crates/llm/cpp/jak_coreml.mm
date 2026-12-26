@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 
 #include "llama.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -333,12 +334,16 @@ void * jak_coreml_load(const char * bundle_dir_c) {
 
         auto * h = new JakCoreMLHandle();
 
-        // 1. Load vocab-only GGUF tokenizer (~10 MB, CPU-only so we never initialize Metal GPU!)
+        // 1. Load vocab-only GGUF tokenizer (~10 MB, direct CPU reg so ggml NEVER initializes Metal GPU!)
         std::string vocab_path = dir + "/tj-qwen35-vocab.gguf";
         llama_model_params mparams = llama_model_default_params();
         mparams.vocab_only = true;
         mparams.n_gpu_layers = 0;
-        ggml_backend_dev_t cpu_devs[2] = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr };
+        ggml_backend_reg_t cpu_reg = ggml_backend_cpu_reg();
+        ggml_backend_dev_t cpu_devs[2] = {
+            (cpu_reg && ggml_backend_reg_dev_count(cpu_reg) > 0) ? ggml_backend_reg_dev_get(cpu_reg, 0) : nullptr,
+            nullptr
+        };
         if (cpu_devs[0]) mparams.devices = cpu_devs;
         h->vocab_model = llama_model_load_from_file(vocab_path.c_str(), mparams);
         if (!h->vocab_model) {
