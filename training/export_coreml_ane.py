@@ -379,7 +379,7 @@ class PrunedLmHeadANE(nn.Module):
 
 
 def build_pruned_vocab_ids(model_dir: Path, target_size: int = PRUNED_VOCAB_SIZE) -> list[int]:
-    """Collect a guaranteed 100%-coverage 16,384-token output vocabulary for JakOffline."""
+    """Collect a guaranteed 100%-coverage pruned output vocabulary for JakOffline."""
     tok = AutoTokenizer.from_pretrained(str(model_dir))
     vocab_size = len(tok)
     keep: set[int] = set()
@@ -391,7 +391,7 @@ def build_pruned_vocab_ids(model_dir: Path, target_size: int = PRUNED_VOCAB_SIZE
         if 0 <= tid < vocab_size:
             keep.add(int(tid))
 
-    # 1b. Explicitly include EVERY Qwen3.5 tool-call XML tag, parameter name, value & formatting token!
+    # 1b. Explicitly include EVERY XML tag AND compact protocol separator/flag token!
     xml_must_have = "\n".join([
         "<tool_call>\n<function=find_route>\n<parameter=origin>\n",
         "\n</parameter>\n<parameter=destination>\n",
@@ -406,23 +406,29 @@ def build_pruned_vocab_ids(model_dir: Path, target_size: int = PRUNED_VOCAB_SIZE
         "<parameter=", "</parameter>", "</function>", "</tool_call>", "<tool_call>",
         "<function=find_route>", "find_route", "waypoints", "prefer_seat", "brt_only",
         "True", "False", "true", "false", "|", " | ", "->", "→",
+        "|W:", "|S", "|B", "|T:", ";", ":", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        "|W:Senayan;Blok M|S", "|W:velbak|B|S", "|T:07:30", "|T:18:00",
     ])
     keep.update(tok.encode(xml_must_have, add_special_tokens=False))
 
-    # 2. Every token appearing in our entire v3 train + val datasets (including tool_calls JSON & XML!)
+    # 2. Every token appearing in our v3 + v4 compact train/val datasets!
     ds_dir = Path("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune")
-    for fn in ["train_v3.jsonl", "val_v3.jsonl"]:
+    for fn in ["train_v3.jsonl", "val_v3.jsonl", "train_v4_compact.jsonl", "val_v4_compact.jsonl"]:
         p = ds_dir / fn
         if p.is_file():
             for line in p.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
                 obj = json.loads(line)
-                keep.update(tok.encode(json.dumps(obj, ensure_ascii=False), add_special_tokens=False))
-                for msg in obj.get("messages", []):
-                    txt = msg.get("content", "")
-                    if txt:
-                        keep.update(tok.encode(txt, add_special_tokens=False))
+                if "target" in obj:
+                    keep.update(tok.encode(str(obj["target"]), add_special_tokens=False))
+                    keep.update(tok.encode(str(obj.get("user", "")), add_special_tokens=False))
+                else:
+                    keep.update(tok.encode(json.dumps(obj, ensure_ascii=False), add_special_tokens=False))
+                    for msg in obj.get("messages", []):
+                        txt = msg.get("content", "")
+                        if txt:
+                            keep.update(tok.encode(txt, add_special_tokens=False))
     n_after_ds = len(keep)
 
     # 3. Every token appearing in all Jakarta GTFS stops, POIs, and route names in tj_offline.db
@@ -595,10 +601,12 @@ def main() -> None:
         default=Path("/home/debian/.gemini/antigravity-cli/scratch/coreml-ane-work/qwen3_5_0_8b_ane_v4"),
     )
     ap.add_argument("--num-chunks", type=int, default=1, choices=[1, 2, 4])
-    ap.add_argument("--max-seq", type=int, default=416)
-    ap.add_argument("--sizes", type=int, nargs="+", default=[1, 5, 16])
+    ap.add_argument("--max-seq", type=int, default=160)
+    ap.add_argument("--sizes", type=int, nargs="+", default=[1, 8, 14, 22])
+    ap.add_argument("--pruned-vocab", type=int, default=8192)
+    ap.add_argument("--compact", action="store_true")
     ap.add_argument("--quant", choices=["lut4_g16", "fp16"], default="lut4_g16")
-    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--only-head", action="store_true")
     args = ap.parse_args()
 
@@ -612,12 +620,12 @@ def main() -> None:
     full_cfg = AutoConfig.from_pretrained(str(args.model_dir))
     cfg = Qwen3_5TextConfig.from_dict(full_cfg.text_config.to_dict())
     print(
-        f"Exporting ANE v4 (chunks={args.num_chunks}, sizes={args.sizes}, max_seq={args.max_seq}, "
-        f"pruned_lm_head={PRUNED_VOCAB_SIZE}, quant={args.quant})..."
+        f"Exporting ANE v5 (chunks={args.num_chunks}, sizes={args.sizes}, max_seq={args.max_seq}, "
+        f"pruned_lm_head={args.pruned_vocab}, compact={args.compact}, quant={args.quant})..."
     )
 
-    # 1. Build 16,384-token pruned vocab map + export embed_weight.q8 + export 8.5 MB SRAM lm_head
-    vocab_ids = build_pruned_vocab_ids(args.model_dir, PRUNED_VOCAB_SIZE)
+    # 1. Build pruned vocab map + export embed_weight.q8 + export SRAM lm_head
+    vocab_ids = build_pruned_vocab_ids(args.model_dir, args.pruned_vocab)
     vocab_map_path = args.out_dir / "vocab_map.bin"
     with vocab_map_path.open("wb") as f:
         f.write(struct.pack("<I", len(vocab_ids)))
@@ -706,12 +714,13 @@ def main() -> None:
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
     meta = {
-        "format_version": 4,
+        "format_version": 5 if args.compact else 4,
         "packed_ssm": True,
         "masked_prefill": True,
+        "compact_protocol": bool(args.compact),
         "multifunction_sizes": args.sizes,
         "pruned_lm_head_vocab": len(vocab_ids),
-        "model": "jakoffline-qwen3.5-0.8b-v3",
+        "model": "jakoffline-qwen3.5-0.8b-v4-compact" if args.compact else "jakoffline-qwen3.5-0.8b-v3",
         "quant": args.quant,
         "max_seq": args.max_seq,
         "hidden_size": cfg.hidden_size,

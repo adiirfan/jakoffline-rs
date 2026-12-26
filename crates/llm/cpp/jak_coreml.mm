@@ -203,6 +203,7 @@ struct JakCoreMLHandle {
     int num_chunks = 1;
     int max_seq = 416;
     bool masked_prefill = false;
+    bool compact_protocol = false;
     int chunk_lin_count[kMaxChunks] = {18, 0, 0, 0};
     uint64_t bundle_fingerprint = 0;
 
@@ -698,6 +699,183 @@ static std::vector<llama_token> build_prompt_draft(
     return toks;
 }
 
+static std::string trim_copy(const std::string & s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n' || s[b - 1] == '?' || s[b - 1] == '.' || s[b - 1] == ',')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string strip_clause_tail(const std::string & s) {
+    std::string low = ascii_lower(s);
+    static const char * kTails[] = {
+        ", biar ", " biar ", ", supaya ", " supaya ", ", agar ", " agar ",
+        ", pengen ", " pengen ", ", prefer ", " prefer ", ", sacrifice ", " sacrifice ",
+        ", tapi ", " tapi ", " dulu", " ya", " dong", " aja", " saja", " gimana",
+        " even if ", " for a better ", " instead"
+    };
+    size_t cut = low.size();
+    for (const char * t : kTails) {
+        size_t p = low.find(t);
+        if (p != std::string::npos && p < cut) cut = p;
+    }
+    return trim_copy(s.substr(0, cut));
+}
+
+static std::string strip_origin_lead(const std::string & s) {
+    std::string t = trim_copy(s);
+    std::string low = ascii_lower(t);
+    static const char * kLeads[] = {
+        "mau pergi dari ", "mau ke ", "pergi dari ", "saya dari ", "aku dari ", "gua dari ", "gue dari ",
+        "i am from ", "i'm from ", "im from ", "i'm at ", "im at ", "from ", "dari ", "di "
+    };
+    for (const char * l : kLeads) {
+        size_t n = std::strlen(l);
+        if (low.size() > n && low.compare(0, n, l) == 0) {
+            return trim_copy(t.substr(n));
+        }
+    }
+    return t;
+}
+
+// Build a 100%-lossless 1-shot whole-line speculative draft for Compact Mode 3 (`origin|dest[|flags]`).
+// Every token is strictly verified against the model's exact greedy argmax via lm_head!
+static std::vector<llama_token> build_compact_line_draft(
+    const llama_vocab * vocab,
+    const std::string & user_text,
+    const std::string & gps_stop,
+    const std::string & prior_o,
+    const std::string & prior_d,
+    int32_t first_tok,
+    int max_len
+) {
+    if (max_len < 2 || user_text.empty() || first_tok < 0) return {};
+    std::string p0 = token_to_str(vocab, first_tok);
+    if (p0.empty() || p0.find('\n') != std::string::npos) return {};
+
+    std::string u_clean = trim_copy(user_text);
+    std::string u_low = ascii_lower(u_clean);
+
+    bool want_seat = (u_low.find("duduk") != std::string::npos || u_low.find("kursi") != std::string::npos
+                      || u_low.find("seat") != std::string::npos || u_low.find("sacrifice") != std::string::npos);
+    bool want_brt = (u_low.find("brt aja") != std::string::npos || u_low.find("bus only") != std::string::npos
+                     || u_low.find("koridor aja") != std::string::npos || u_low.find("tanpa krl") != std::string::npos);
+
+    std::string flags;
+    if (want_brt) flags += "|B";
+    if (want_seat) flags += "|S";
+
+    std::vector<std::string> candidates;
+
+    // 1. Check multi-stop chains (`terus ke`, `lalu ke`, `terus`, `lalu`)
+    {
+        std::vector<std::string> segs;
+        size_t pos = 0;
+        while (pos < u_clean.size()) {
+            size_t next_p = std::string::npos;
+            size_t sep_len = 0;
+            for (const char * sep : {" terus ke ", " lalu ke ", " terus ", " lalu ", " then to ", " then "}) {
+                size_t f = u_low.find(sep, pos);
+                if (f != std::string::npos && f < next_p) {
+                    next_p = f;
+                    sep_len = std::strlen(sep);
+                }
+            }
+            if (next_p == std::string::npos) {
+                segs.push_back(trim_copy(u_clean.substr(pos)));
+                break;
+            }
+            segs.push_back(trim_copy(u_clean.substr(pos, next_p - pos)));
+            pos = next_p + sep_len;
+        }
+        if (segs.size() >= 2) {
+            // Split first segment on ` ke ` / ` to ` if present (e.g. "dari pik 2 ke senayan" -> ["pik 2", "senayan"])
+            std::vector<std::string> stops;
+            std::string s0 = strip_origin_lead(segs[0]);
+            std::string s0_low = ascii_lower(s0);
+            size_t split_p = s0_low.find(" ke ");
+            size_t split_len = 4;
+            if (split_p == std::string::npos) {
+                split_p = s0_low.find(" to ");
+                split_len = 4;
+            }
+            if (split_p != std::string::npos) {
+                stops.push_back(trim_copy(s0.substr(0, split_p)));
+                stops.push_back(trim_copy(s0.substr(split_p + split_len)));
+            } else {
+                stops.push_back(s0);
+            }
+            for (size_t i = 1; i < segs.size(); ++i) {
+                std::string si = strip_clause_tail(segs[i]);
+                if (!si.empty()) stops.push_back(si);
+            }
+            if (stops.size() >= 3) {
+                std::string wps;
+                for (size_t i = 1; i + 1 < stops.size(); ++i) {
+                    if (!wps.empty()) wps += ";";
+                    wps += stops[i];
+                }
+                candidates.push_back(stops.front() + "|" + stops.back() + "|W:" + wps + flags);
+            }
+        }
+    }
+
+    // 2. Standard explicit `dari X ke Y` / `from X to Y`
+    for (const char * sep : {" ke ", " to ", " -> ", " → "}) {
+        size_t p = u_low.find(sep);
+        if (p != std::string::npos && p > 0) {
+            std::string left = strip_origin_lead(u_clean.substr(0, p));
+            std::string right = strip_clause_tail(u_clean.substr(p + std::strlen(sep)));
+            // Strip filler like ", about" at end of left ("tanjung duren, about")
+            size_t comma = left.find(',');
+            if (comma != std::string::npos) left = trim_copy(left.substr(0, comma));
+            if (!left.empty() && !right.empty()) {
+                candidates.push_back(left + "|" + right + flags);
+            }
+            break;
+        }
+    }
+
+    // 3. Implicit origin via GPS or Prior route
+    std::string fb_orig = !prior_o.empty() ? prior_o : gps_stop;
+    if (!fb_orig.empty()) {
+        for (const char * pref : {"going to ", "mau ke ", "go to ", "kalo ke ", "kalau ke ", "ke ", "to "}) {
+            size_t p = u_low.find(pref);
+            if (p != std::string::npos) {
+                std::string dst = strip_clause_tail(u_clean.substr(p + std::strlen(pref)));
+                if (!dst.empty()) {
+                    candidates.push_back(fb_orig + "|" + dst + flags);
+                }
+                break;
+            }
+        }
+        if (!prior_o.empty() && !prior_d.empty()) {
+            candidates.push_back(prior_o + "|" + prior_d + flags);
+        }
+    }
+
+    // Match the candidate whose first token matches `first_tok` (with case adaptation to p0!)
+    std::string p0_low = ascii_lower(p0);
+    for (const std::string & raw_c : candidates) {
+        std::vector<std::string> variants = {raw_c};
+        std::string c_low = ascii_lower(raw_c);
+        if (c_low.size() >= p0_low.size() && c_low.compare(0, p0_low.size(), p0_low) == 0) {
+            std::string adapted = p0 + raw_c.substr(p0_low.size());
+            variants.insert(variants.begin(), adapted);
+        }
+        variants.push_back(c_low);
+        for (const std::string & v : variants) {
+            auto toks = tokenize_exact(vocab, v);
+            if (toks.size() >= 2 && toks[0] == (llama_token) first_tok) {
+                if ((int) toks.size() > max_len) toks.resize((size_t) max_len);
+                return toks;
+            }
+        }
+    }
+    return {};
+}
+
 static bool step_batch_raw(
     JakCoreMLHandle * h,
     int slot,
@@ -917,9 +1095,11 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                     NSNumber * nc = meta[@"num_chunks"];
                     NSNumber * ms = meta[@"max_seq"];
                     NSNumber * mp = meta[@"masked_prefill"];
+                    NSNumber * cp = meta[@"compact_protocol"];
                     if (nc && nc.intValue >= 1 && nc.intValue <= kMaxChunks) h->num_chunks = nc.intValue;
                     if (ms && ms.intValue >= 128 && ms.intValue <= 2048) h->max_seq = ms.intValue;
                     if (mp) h->masked_prefill = mp.boolValue;
+                    if (cp) h->compact_protocol = cp.boolValue;
                     NSArray * cmeta = meta[@"chunks"];
                     if ([cmeta isKindOfClass:[NSArray class]]) {
                         for (int c = 0; c < h->num_chunks && c < (int) cmeta.count; ++c) {
@@ -1169,9 +1349,9 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                 if (!slots_str.empty()) slots_str += ",";
                 slots_str += std::to_string(h->slot_sizes[s]);
             }
-            COREML_LOG("CoreML v4 ANE READY on backend=%s (%d chunk%s, masked=%d, batch=[%s], head_vocab=%zu, max_seq=%d)",
-                       h->backend_name.c_str(), h->num_chunks, h->num_chunks == 1 ? "" : "s",
-                       h->masked_prefill ? 1 : 0, slots_str.c_str(),
+            COREML_LOG("CoreML v%d ANE READY on backend=%s (%d chunk%s, masked=%d, compact=%d, batch=[%s], head_vocab=%zu, max_seq=%d)",
+                       h->compact_protocol ? 5 : 4, h->backend_name.c_str(), h->num_chunks, h->num_chunks == 1 ? "" : "s",
+                       h->masked_prefill ? 1 : 0, h->compact_protocol ? 1 : 0, slots_str.c_str(),
                        h->vocab_map.empty() ? (size_t) h->embed_vocab : h->vocab_map.size(), h->max_seq);
             return h;
         }
@@ -1182,6 +1362,11 @@ void * jak_coreml_load(const char * bundle_dir_c) {
 const char * jak_coreml_backend_name(void * raw_handle) {
     if (!raw_handle) return "ANE";
     return static_cast<JakCoreMLHandle *>(raw_handle)->backend_name.c_str();
+}
+
+int jak_coreml_is_compact(void * raw_handle) {
+    if (!raw_handle) return 0;
+    return static_cast<JakCoreMLHandle *>(raw_handle)->compact_protocol ? 1 : 0;
 }
 
 int jak_coreml_warmup_prefix(void * raw_handle, const char * prefix_c) {
@@ -1287,7 +1472,8 @@ int jak_coreml_complete(
     auto * h = static_cast<JakCoreMLHandle *>(raw_handle);
     @autoreleasepool {
         std::string prompt(prompt_c);
-        const bool stop_on_tool_close = (mode >= 1);
+        const bool compact_mode = (mode == 3);
+        const bool stop_on_tool_close = (mode == 1 || mode == 2);
         bool fast_jump = (mode == 2);
 
         const std::string kStartPrefix   = "<tool_call>\n<function=find_route>\n<parameter=origin>\n";
@@ -1355,18 +1541,180 @@ int jak_coreml_complete(
             return -3;
         }
 
-        // Build lossless prompt-lookup haystack (user query + GPS/Prior stop names) for speculative verification
-        std::string draft_haystack;
-        if (fast_jump && h->masked_prefill && h->num_slots >= 2) {
+        // Extract user_text / GPS / Prior context for lossless speculative drafting
+        std::string user_text_only, gps_stop, prior_o, prior_d;
+        {
             size_t u_pos = prompt.find("<|im_start|>user\n");
             if (u_pos != std::string::npos) {
                 size_t u_start = u_pos + 17;
                 size_t u_end = prompt.find("<|im_end|>", u_start);
                 if (u_end != std::string::npos) {
-                    draft_haystack = prompt.substr(u_start, u_end - u_start);
+                    user_text_only = prompt.substr(u_start, u_end - u_start);
                 }
             }
-            // Also append any GPS nearest stop or Prior route context from system prompt
+            size_t gp = prompt.find("GPS: \"");
+            if (gp != std::string::npos) {
+                size_t ge = prompt.find('"', gp + 6);
+                if (ge != std::string::npos) gps_stop = prompt.substr(gp + 6, ge - (gp + 6));
+            }
+            size_t po = prompt.find("Prior: origin=\"");
+            if (po != std::string::npos) {
+                size_t poe = prompt.find('"', po + 15);
+                if (poe != std::string::npos) prior_o = prompt.substr(po + 15, poe - (po + 15));
+                size_t pd = prompt.find("destination=\"", poe);
+                if (pd != std::string::npos) {
+                    size_t pde = prompt.find('"', pd + 13);
+                    if (pde != std::string::npos) prior_d = prompt.substr(pd + 13, pde - (pd + 13));
+                }
+            }
+        }
+
+        // Fast path for Mode 3 (Compact 1-line protocol: `origin|dest[|flags]<|im_end|>`)
+        // Uses 1-shot whole-line lossless speculative verification -> ENTIRE query in 2 ANE calls!
+        if (compact_mode) {
+            std::string out;
+            bool tried_spec = false;
+            int max_spec_S = (h->masked_prefill && h->num_slots >= 2) ? h->slot_sizes[h->num_slots - 1] : 0;
+
+            for (int step = 0; step < max_tokens && cur_pos < h->max_seq - 2; ++step) {
+                if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
+                    break;
+                }
+                if (!tried_spec && max_spec_S >= 4) {
+                    tried_spec = true;
+                    auto draft = build_compact_line_draft(h->vocab, user_text_only, gps_stop, prior_o, prior_d, next_tok,
+                                                          std::min(max_spec_S, h->max_seq - cur_pos));
+                    if (draft.size() >= 2) {
+                        const int L = (int) draft.size();
+                        // Pick SMALLEST masked slot >= L (e.g. L=8..10 -> s10, L=11..14 -> s14, L=15..22 -> s22!)
+                        int use_slot = -1;
+                        for (int s = 1; s < h->num_slots; ++s) {
+                            if (h->slot_sizes[s] >= L && cur_pos + h->slot_sizes[s] <= h->max_seq) {
+                                use_slot = s;
+                                break;
+                            }
+                        }
+                        if (use_slot >= 1) {
+                            const int pre_pos = cur_pos;
+                            MLFeatureValue * pre_conv[kMaxChunks] = {};
+                            MLFeatureValue * pre_rec[kMaxChunks] = {};
+                            for (int c = 0; c < h->num_chunks; ++c) {
+                                pre_conv[c] = cur_conv[c];
+                                pre_rec[c] = cur_rec[c];
+                            }
+                            MLFeatureValue * hidden_out = nil;
+                            if (step_batch_raw(h, use_slot, draft.data(), L, pre_pos, cur_conv, cur_rec, &hidden_out, &stats, true)) {
+                                int accepted = 1;
+                                int32_t final_next = -1;
+                                bool head_ok = true;
+                                for (int j = 0; j < L; ++j) {
+                                    auto th0 = std::chrono::steady_clock::now();
+                                    int32_t pj = -1;
+                                    if (!run_lm_head(h, hidden_out, h->slot_sizes[use_slot], j + 1, &pj)) {
+                                        head_ok = false;
+                                        break;
+                                    }
+                                    auto th1 = std::chrono::steady_clock::now();
+                                    stats.head_calls += 1;
+                                    stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                                    final_next = pj;
+                                    if (j + 1 < L) {
+                                        if (pj == (int32_t) draft[(size_t) (j + 1)]) {
+                                            accepted = j + 2;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (head_ok) {
+                                    for (int j = 0; j < accepted; ++j) {
+                                        out.append(token_to_str(h->vocab, (int32_t) draft[(size_t) j]));
+                                    }
+                                    if (accepted == L) {
+                                        // 100% FULL-LINE MATCH! Check if model already predicted <|im_end|>!
+                                        cur_pos = pre_pos + L;
+                                        next_tok = final_next;
+                                        if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
+                                            break;
+                                        }
+                                        continue;
+                                    } else {
+                                        // Partial match: if final_next is ALREADY EOG/newline, we're DONE without even replaying!
+                                        if (final_next < 0 || llama_vocab_is_eog(h->vocab, (llama_token) final_next)) {
+                                            break;
+                                        }
+                                        std::string fn_str = token_to_str(h->vocab, final_next);
+                                        if (fn_str.find('\n') != std::string::npos) {
+                                            break;
+                                        }
+                                        // Otherwise roll back SSM state to pre_pos and replay ONLY accepted tokens
+                                        for (int c = 0; c < h->num_chunks; ++c) {
+                                            cur_conv[c] = pre_conv[c];
+                                            cur_rec[c] = pre_rec[c];
+                                        }
+                                        int replay_slot = 0;
+                                        if (accepted >= 2) {
+                                            for (int s = 1; s < h->num_slots; ++s) {
+                                                if (h->slot_sizes[s] >= accepted && pre_pos + h->slot_sizes[s] <= h->max_seq) {
+                                                    replay_slot = s;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (replay_slot == 0 && accepted > 1) {
+                                            if (!feed_tokens_batched(h, draft.data(), accepted, cur_pos, cur_conv, cur_rec, nullptr, &stats)) {
+                                                break;
+                                            }
+                                        } else {
+                                            if (!step_batch_raw(h, replay_slot, draft.data(), accepted, pre_pos,
+                                                                cur_conv, cur_rec, nullptr, &stats, true)) {
+                                                break;
+                                            }
+                                            cur_pos = pre_pos + accepted;
+                                        }
+                                        next_tok = final_next;
+                                        continue;
+                                    }
+                                }
+                            }
+                            for (int c = 0; c < h->num_chunks; ++c) {
+                                cur_conv[c] = pre_conv[c];
+                                cur_rec[c] = pre_rec[c];
+                            }
+                        }
+                    }
+                }
+
+                std::string piece_str = token_to_str(h->vocab, next_tok);
+                size_t nl = piece_str.find('\n');
+                if (nl != std::string::npos) {
+                    out.append(piece_str.data(), nl);
+                    break;
+                }
+                out.append(piece_str);
+                if (out.find("<|im_end|>") != std::string::npos) {
+                    out.resize(out.find("<|im_end|>"));
+                    break;
+                }
+                llama_token nt = (llama_token) next_tok;
+                if (!step_batch(h, 0, &nt, 1, cur_pos++, cur_conv, cur_rec, &next_tok, &stats, true)) {
+                    break;
+                }
+            }
+
+            COREML_LOG("profile: prefill=%d toks/%d calls (%.1f ms) | decode=%d toks (%.1f ms) | head=%d calls (%.1f ms)",
+                       stats.prefill_toks, stats.prefill_calls, stats.prefill_ms,
+                       stats.decode_toks, stats.decode_ms, stats.head_calls, stats.head_ms);
+
+            int copy_len = (int) std::min(out.size(), (size_t) (out_cap - 1));
+            std::memcpy(out_buf, out.data(), (size_t) copy_len);
+            out_buf[copy_len] = '\0';
+            return copy_len;
+        }
+
+        // Build lossless prompt-lookup haystack (user query + GPS/Prior stop names) for XML Mode 2 speculative verification
+        std::string draft_haystack = user_text_only;
+        if (fast_jump && h->masked_prefill && h->num_slots >= 2) {
             for (const char * marker : {"User GPS nearest stop: \"", "Prior route: "}) {
                 size_t mp = prompt.find(marker);
                 if (mp != std::string::npos) {

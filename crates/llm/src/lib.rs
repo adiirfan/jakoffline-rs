@@ -14,6 +14,8 @@ use std::time::Instant;
 
 const SYSTEM_PROMPT: &str = "You are an offline Jakarta transit guide (TransJakarta, Mikrotrans, MRT, LRT, KRL, KA Bandara). Always call find_route before answering. Keep exact stop names/qualifiers and prior origin/destination on follow-ups.";
 
+const COMPACT_SYSTEM_PROMPT: &str = "Extract Jakarta transit route as: origin|destination or origin|destination|flags (W:wp1;wp2, S, B, T:HH:MM). Keep exact stop names & prior origin/dest on follow-ups.";
+
 const TOOLS_BLOCK: &str = r#"# Tools
 
 You have access to the following functions:
@@ -126,14 +128,19 @@ impl LocalAssistant {
         let t0 = Instant::now();
         match EmbeddedLlm::load(path, 2048, threads) {
             Ok(mut llm) => {
-                // Pre-warm the static 179-token system+tools prefix off-thread right after load
+                // Pre-warm the static system prefix off-thread right after load
                 // so even Turn 1 gets a 100% prefix cache hit!
-                let static_prefix = format!("<|im_start|>system\n{TOOLS_BLOCK}\n\n{SYSTEM_PROMPT}");
+                let static_prefix = if llm.is_compact {
+                    format!("<|im_start|>system\n{COMPACT_SYSTEM_PROMPT}")
+                } else {
+                    format!("<|im_start|>system\n{TOOLS_BLOCK}\n\n{SYSTEM_PROMPT}")
+                };
                 let _ = llm.warmup_prefix(&static_prefix);
                 eprintln!(
-                    "[jak-llm] Loaded on-device GGUF {} on {} in {:.0} ms ({} threads, prefix warmed)",
+                    "[jak-llm] Loaded on-device GGUF {} on {} (compact={}) in {:.0} ms ({} threads, prefix warmed)",
                     llm.model_name,
                     llm.backend_name,
+                    llm.is_compact,
                     t0.elapsed().as_secs_f64() * 1000.0,
                     threads
                 );
@@ -718,18 +725,49 @@ impl LocalAssistant {
         p
     }
 
+    fn build_compact_route_prompt(&self, user_text: &str) -> String {
+        let mut p = String::with_capacity(384);
+        p.push_str("<|im_start|>system\n");
+        p.push_str(COMPACT_SYSTEM_PROMPT);
+        let explicit_new_route = has_explicit_new_route(user_text);
+        let prior_is_explicit = self.last_origin.as_deref().is_some_and(|lo| !is_gps_origin(lo));
+        let use_prior_for_prompt = !explicit_new_route
+            && self.last_destination.is_some()
+            && prior_is_explicit
+            && (self.gps_origin.is_none() || is_prior_route_followup(user_text));
+        if use_prior_for_prompt {
+            if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+                p.push_str(&format!("\nPrior: origin=\"{}\", destination=\"{}\"", gps_label(lo), gps_label(ld)));
+            }
+        } else if !explicit_new_route {
+            if let Some(go) = &self.gps_origin {
+                p.push_str(&format!("\nGPS: \"{}\"", gps_label(go)));
+            } else if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+                p.push_str(&format!("\nPrior: origin=\"{}\", destination=\"{}\"", gps_label(lo), gps_label(ld)));
+            }
+        }
+        p.push_str("<|im_end|>\n<|im_start|>user\n");
+        p.push_str(user_text);
+        p.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        p
+    }
+
     fn extract_via_embedded_llm(&mut self, user_text: &str) -> Option<(String, String, Vec<String>, Option<String>, bool, bool, f64, String)> {
         if !self.ensure_loaded() {
             return None;
         }
-        let prompt = self.build_qwen35_tool_prompt(user_text);
-        // Mode 2 (fast-jump) forces structured <tool_call><function=find_route> XML and peeks
-        // after destination so waypoints / prefer_seat / time / brt_only still emit cleanly!
-        let mode = 2;
+        let is_compact = self.embedded.as_ref().is_some_and(|l| l.is_compact);
+        let prompt = if is_compact {
+            self.build_compact_route_prompt(user_text)
+        } else {
+            self.build_qwen35_tool_prompt(user_text)
+        };
+        // Mode 3 = compact 1-line protocol (`origin|dest|flags`); Mode 2 = legacy XML fast-jump.
+        let (mode, max_toks) = if is_compact { (3, 40) } else { (2, 112) };
         let t0 = Instant::now();
         let llm = self.embedded.as_mut()?;
         let backend = llm.backend_name.clone();
-        let raw = llm.complete_mode(&prompt, 112, mode).ok()?;
+        let raw = llm.complete_mode(&prompt, max_toks, mode).ok()?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!("[jak-llm] Qwen3.5-0.8B/{} ({:.1} ms) -> {}", backend, elapsed_ms, raw.replace('\n', " "));
 
@@ -1122,6 +1160,39 @@ fn parse_qwen_tool_params(raw: &str) -> Option<HashMap<String, String>> {
     }
     if !map.is_empty() {
         return Some(map);
+    }
+    // Compact 1-line protocol (LoRA v4): `origin|destination[|W:wp1;wp2][|T:HH:MM][|B][|S]`
+    let clean = raw
+        .split("<|im_end|>")
+        .next()
+        .unwrap_or(raw)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if clean.contains('|') && !clean.starts_with('<') && !clean.starts_with('{') {
+        let parts: Vec<&str> = clean.split('|').map(str::trim).collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            map.insert("origin".to_string(), parts[0].to_string());
+            map.insert("destination".to_string(), parts[1].to_string());
+            for flag in &parts[2..] {
+                if let Some(w) = flag.strip_prefix("W:").or_else(|| flag.strip_prefix("w:")) {
+                    let w_norm = w.trim().replace(';', "|");
+                    if !w_norm.is_empty() {
+                        map.insert("waypoints".to_string(), w_norm);
+                    }
+                } else if let Some(t) = flag.strip_prefix("T:").or_else(|| flag.strip_prefix("t:")) {
+                    if t.contains(':') {
+                        map.insert("time".to_string(), t.trim().to_string());
+                    }
+                } else if flag.eq_ignore_ascii_case("S") || flag.eq_ignore_ascii_case("seat") {
+                    map.insert("prefer_seat".to_string(), "true".to_string());
+                } else if flag.eq_ignore_ascii_case("B") || flag.eq_ignore_ascii_case("brt") {
+                    map.insert("brt_only".to_string(), "true".to_string());
+                }
+            }
+            return Some(map);
+        }
     }
     if let (Some(a), Some(b)) = (raw.find('{'), raw.rfind('}')) {
         if a < b {

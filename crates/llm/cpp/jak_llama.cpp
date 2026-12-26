@@ -248,6 +248,24 @@ const char * jak_llama_backend_name(void * raw_handle) {
     return static_cast<JakLlamaHandle *>(raw_handle)->backend_name.c_str();
 }
 
+int jak_llama_is_compact(void * raw_handle) {
+    if (!raw_handle) return 0;
+    auto * h = static_cast<JakLlamaHandle *>(raw_handle);
+    if (!h->model) return 0;
+    char buf[256] = {};
+    int n = llama_model_meta_val_str(h->model, "general.name", buf, sizeof(buf));
+    if (n > 0) {
+        std::string s(buf);
+        for (char & c : s) {
+            if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+        }
+        if (s.find("compact") != std::string::npos || s.find("v4") != std::string::npos) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static bool decode_tokens_at(llama_context * ctx, int n_batch, const llama_token * toks, int n_toks, int start_pos) {
     if (n_toks <= 0) return true;
     int chunk_cap = std::min(n_batch, n_toks);
@@ -523,7 +541,12 @@ int jak_llama_complete(
                 out.resize(pos);
                 break;
             }
-            if (stop_on_tool_close && out.find("</tool_call>") != std::string::npos) {
+            if (stop_on_tool_close == 3 && out.find('\n') != std::string::npos) {
+                size_t pos = out.find('\n');
+                out.resize(pos);
+                break;
+            }
+            if (stop_on_tool_close == 1 && out.find("</tool_call>") != std::string::npos) {
                 break;
             }
         }

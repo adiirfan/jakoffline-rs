@@ -8,6 +8,7 @@ use std::path::Path;
 unsafe extern "C" {
     fn jak_llama_load(model_path: *const c_char, n_ctx: c_int, n_threads: c_int) -> *mut c_void;
     fn jak_llama_backend_name(handle: *mut c_void) -> *const c_char;
+    fn jak_llama_is_compact(handle: *mut c_void) -> c_int;
     fn jak_llama_warmup_prefix(handle: *mut c_void, prefix: *const c_char) -> c_int;
     fn jak_llama_complete(
         handle: *mut c_void,
@@ -24,6 +25,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn jak_coreml_load(bundle_dir: *const c_char) -> *mut c_void;
     fn jak_coreml_backend_name(handle: *mut c_void) -> *const c_char;
+    fn jak_coreml_is_compact(handle: *mut c_void) -> c_int;
     fn jak_coreml_warmup_prefix(handle: *mut c_void, prefix: *const c_char) -> c_int;
     fn jak_coreml_complete(
         handle: *mut c_void,
@@ -53,6 +55,7 @@ pub struct EmbeddedLlm {
     kind: BackendKind,
     pub model_name: String,
     pub backend_name: String,
+    pub is_compact: bool,
 }
 
 unsafe impl Send for EmbeddedLlm {}
@@ -86,11 +89,13 @@ impl EmbeddedLlm {
                     CStr::from_ptr(p).to_string_lossy().into_owned()
                 }
             };
+            let is_compact = unsafe { jak_coreml_is_compact(ptr) != 0 };
             return Ok(Self {
                 ptr,
                 kind: BackendKind::CoreMl,
                 model_name,
                 backend_name,
+                is_compact,
             });
         }
 
@@ -113,11 +118,13 @@ impl EmbeddedLlm {
                     CStr::from_ptr(p).to_string_lossy().into_owned()
                 }
             };
+            let is_compact = unsafe { jak_llama_is_compact(ptr) != 0 };
             return Ok(Self {
                 ptr,
                 kind: BackendKind::Llama,
                 model_name,
                 backend_name,
+                is_compact,
             });
         }
 
