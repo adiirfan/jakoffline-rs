@@ -11,17 +11,19 @@ Works with **zero internet connection** across **Android**, **iOS**, and **Linux
 - **Multi-Modal Jabodetabek Routing (RAPTOR)**
   - **TransJakarta** (BRT, Non-BRT, Angkutan Umum Integrasi, Mikrotrans/JakLingko, Transjabodetabek, Royaltrans, Rusun, Bus Wisata) + **MRT Jakarta** + **LRT Jakarta** + **LRT Jabodebek** + **KRL Commuter Line** + **KA Bandara**.
   - Respects real transfer rules (in-halte free BRT transfers vs. tap-out/tap-in cross-mode transfers, Blok M bay tap-out rules, JakLingko integrated fare capping, active time-of-day schedules in WIB, and typo-tolerant fuzzy stop/POI matching).
-  - Supports **Cheaper**, **Bus Only**, **Other Route** (diversified alternatives), and **Reverse** filters.
-- **On-Device Fine-Tuned LLM (`Qwen3.5-0.8B`)**
+  - **Parallel Feeder Discovery**: surfaces equivalent buses sharing a corridor both as options and inline (`or 3F, 9, 9E`).
+  - **Seat-First Early Boarding (`Seat` filter & chat)**: shifts transfers on long trunk lines closer to their origin terminus (e.g., boarding `T31` at **ASEAN/CSW `#2`** or **Blok M `#1`** instead of crowded mid-route stops).
+  - **Multi-Stop Chained Trips**: plan 3–4 stop trips in a single message (e.g., *"dari PIK terus ke Velbak terus ke Manggarai"*).
+  - Supports **Other**, **Cheaper**, **Bus Only**, **Seat**, and **Reverse** filter pills.
+- **On-Device Fine-Tuned LLM (`Qwen3.5-0.8B` LoRA v3)**
   - Embedded static `llama.cpp` inference with static system-prompt KV prefix caching and structured tool-call acceleration.
-  - Hardware acceleration: **Apple Metal** on iPhone/iPad (`~150–170 ms/turn` on iPhone 18 Pro Max), **Vulkan 1.2+** or **ARMv8.2 CPU+FP16** on Android (`~2.1–2.8 s/turn` on Snapdragon 845).
-  - Natural casual Indonesian & English conversational follow-ups (*"kalo pulangnya gimana?"*, *"yang lebih murah?"*, *"bus only"*).
-- **Offline Vector Map (`wgpu` + `PMTiles`)**
-  - Pure-Rust MVT tile decoder and `tiny-skia` rasterizer uploaded to a `wgpu` texture atlas with AMOLED Black and Pure White themes.
-  - Smooth pan, pinch-to-zoom, live offline GPS dot, and interactive multi-option route highlighting.
-- **100% Offline Street-Level Turn-by-Turn Voice Navigation (`0 MB` extra)**
-  - Builds a walkable street graph on-the-fly directly from the bundled `z=14` `roads` layer in `jakarta.pmtiles` (`~8–14 ms` A\* search with real Jakarta street names).
-  - Live GPS + compass heading, automatic off-route rerouting, blue dashed street path, floating turn-by-turn banner (`Voice`/`Mute`/`Stop`), and native offline TTS (`AVSpeechSynthesizer` on iOS, `android.speech.tts.TextToSpeech` on Android, `spd-say` on Linux).
+  - Fine-tuned on 3,321 Jakarta transit examples (single-route, multi-stop, Seat-First, GPS-origin, follow-ups, typos/slang).
+  - Hardware acceleration: **Apple Metal** on iPhone/iPad, **Vulkan 1.2+** on Linux Desktop, and **ARMv8.2 CPU+FP16** on Android.
+- **Full-Screen Google Maps–Style Navigation Mode & Saved Trips**
+  - Save any route for persistent trip guidance across app restarts with turn-by-turn offline voice (`AVSpeechSynthesizer` / Android `TextToSpeech` / `spd-say`), Heading-Up / North-Up map rotation, directional facing cone, and 60–120 FPS zoom/pan performance.
+  - Builds walkable street paths directly from the bundled `z=14` `roads` layer in `jakarta.pmtiles` (`0 MB` extra).
+- **Automated 6-Hour OTA Transit Database Updates (`DB` HUD)**
+  - GitHub Actions rebuilds `tj_offline.db.gz` (~3 MB) every 6 hours into the rolling [`db-latest`](https://github.com/adiirfan/jakoffline-rs/releases/tag/db-latest) release; apps auto-update on a user-chosen interval (`Off / 6h / 12h / 24h / 7d`) and hot-reload with zero app reinstall needed.
 
 ---
 

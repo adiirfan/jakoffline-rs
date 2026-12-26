@@ -76,7 +76,8 @@ jobs:
               --clobber
             gh release edit db-latest \
               --title "Offline Transit Database (Latest)" \
-              --notes "$NOTES"
+              --notes "$NOTES" \
+              --latest=false
           else
             gh release create db-latest \
               /tmp/jak-db-out/tj_offline.db.gz \

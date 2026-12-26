@@ -12,10 +12,18 @@ android {
         applicationId = "dev.jakoffline.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            // Sign with debug key so release APKs are directly sideloadable & upgrade cleanly over dev builds
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
