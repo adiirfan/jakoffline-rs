@@ -1534,7 +1534,7 @@ mod tests {
                         .any(|w| w.to_lowercase().contains(must_mid))
             });
             let wps_dbg = t.route.as_ref().map(|r| format!("{:?}", r.waypoints)).unwrap_or_default();
-            println!("  [{}] ({:.0}ms) {q} => wps={wps_dbg}", if ok { "PASS" } else { "FAIL" }, t.llm_ms);
+            println!("  [{}] ({:.0}ms) {q} => wps={wps_dbg}{}", if ok { "PASS" } else { "FAIL" }, t.llm_ms, if ok { String::new() } else { format!(" | reply={}", t.reply) });
             if ok { multi_pass += 1; }
         }
         println!("\nSUMMARY: Regression {reg_pass}/{reg_total} | Multi-stop {multi_pass}/{}", multi_cases.len());
@@ -1618,7 +1618,7 @@ mod tests {
                         .any(|w| w.to_lowercase().contains(must_mid))
             });
             let wps_dbg = t.route.as_ref().map(|r| format!("{:?}", r.waypoints)).unwrap_or_default();
-            println!("  [{}] ({:.0}ms) {q} => wps={wps_dbg}", if ok { "PASS" } else { "FAIL" }, t.llm_ms);
+            println!("  [{}] ({:.0}ms) {q} => wps={wps_dbg}{}", if ok { "PASS" } else { "FAIL" }, t.llm_ms, if ok { String::new() } else { format!(" | reply={}", t.reply) });
             if ok { multi_pass += 1; }
         }
 
