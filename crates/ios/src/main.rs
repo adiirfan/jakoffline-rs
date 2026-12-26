@@ -246,6 +246,21 @@ mod ios_app {
                 post(Ev::Keyboard(0.0));
             }
 
+            #[unsafe(method(appDidBecomeActive:))]
+            fn app_did_become_active(&self, _note: &NSNotification) {
+                LIVE.with(|slot| {
+                    if let Some(rc) = slot.borrow().as_ref() {
+                        if let Some(mgr) = rc.borrow().loc_mgr.as_ref() {
+                            unsafe {
+                                let _: () = msg_send![&**mgr, stopUpdatingLocation];
+                                let _: () = msg_send![&**mgr, startUpdatingLocation];
+                            }
+                        }
+                    }
+                });
+                post(Ev::Wake);
+            }
+
             #[unsafe(method(locationManager:didUpdateLocations:))]
             fn did_update_locations(&self, _mgr: *mut AnyObject, locations: &NSArray<AnyObject>) {
                 if let Some(loc) = locations.lastObject() {
@@ -271,6 +286,9 @@ mod ios_app {
                     }
                 }
             }
+
+            #[unsafe(method(locationManager:didFailWithError:))]
+            fn did_fail_with_error(&self, _mgr: *mut AnyObject, _err: *mut AnyObject) {}
 
             #[unsafe(method(locationManagerDidChangeAuthorization:))]
             fn did_change_auth(&self, mgr: *mut AnyObject) {
@@ -764,6 +782,13 @@ mod ios_app {
                 addObserver: &*ticker,
                 selector: sel!(keyboardHidden:),
                 name: ns_string!("UIKeyboardWillHideNotification"),
+                object: std::ptr::null::<AnyObject>()
+            ];
+            let _: () = msg_send![
+                &*nc,
+                addObserver: &*ticker,
+                selector: sel!(appDidBecomeActive:),
+                name: ns_string!("UIApplicationDidBecomeActiveNotification"),
                 object: std::ptr::null::<AnyObject>()
             ];
         }

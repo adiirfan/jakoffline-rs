@@ -219,6 +219,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
 
     override fun onResume() {
         super.onResume()
+        // Re-sync GPS listener & freshest location whenever returning from background
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        ) {
+            startOfflineGps()
+        }
         val sm = sensorManager ?: return
         val rot = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         if (rot != null) {

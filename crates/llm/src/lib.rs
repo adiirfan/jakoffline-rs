@@ -167,6 +167,36 @@ impl LocalAssistant {
         self.filters = new_filters;
     }
 
+    pub fn set_gps_origin(&mut self, new_gps: String) {
+        self.gps_origin = Some(new_gps.clone());
+        // If prior conversation origin was GPS-based ("@gps:..." or restored "My Location (...)"),
+        // refresh it immediately so follow-ups & un-cleared chats never reuse a stale GPS location!
+        if self.last_origin.as_deref().is_some_and(is_gps_origin) {
+            self.last_origin = Some(new_gps.clone());
+        }
+        if self.base_origin.as_deref().is_some_and(is_gps_origin) {
+            self.base_origin = Some(new_gps.clone());
+        }
+        if let Some(wps) = &mut self.base_waypoints {
+            if wps.first().is_some_and(|w| is_gps_origin(w)) {
+                wps[0] = new_gps;
+            }
+        }
+    }
+
+    fn live_fallback_origin(&self, user_text: &str) -> Option<String> {
+        let keep_prior_explicit = self
+            .last_origin
+            .as_deref()
+            .is_some_and(|lo| !is_gps_origin(lo))
+            && (self.gps_origin.is_none() || is_prior_route_followup(user_text));
+        if keep_prior_explicit {
+            self.last_origin.clone()
+        } else {
+            self.gps_origin.clone().or_else(|| self.last_origin.clone())
+        }
+    }
+
     pub fn reset_conversation(&mut self) {
         self.base_origin = None;
         self.base_destination = None;
@@ -390,10 +420,7 @@ impl LocalAssistant {
         if self.model_path.is_none() && self.embedded.is_none() {
             if let Some((mut wps, has_explicit_origin)) = extract_multi_stops(trimmed) {
                 if !has_explicit_origin {
-                    let fallback_orig = match &self.last_origin {
-                        Some(lo) if !lo.starts_with("@gps:") => Some(lo.clone()),
-                        _ => self.gps_origin.clone().or_else(|| self.last_origin.clone()),
-                    };
+                    let fallback_orig = self.live_fallback_origin(trimmed);
                     if let Some(fo) = fallback_orig {
                         wps.insert(0, fo);
                     } else {
@@ -489,10 +516,7 @@ impl LocalAssistant {
         }
 
         let final_orig = if orig.is_empty() {
-            match &self.last_origin {
-                Some(lo) if !lo.starts_with("@gps:") => lo.clone(),
-                _ => self.gps_origin.clone().or_else(|| self.last_origin.clone()).unwrap_or_default(),
-            }
+            self.live_fallback_origin(trimmed).unwrap_or_default()
         } else {
             orig
         };
@@ -654,10 +678,18 @@ impl LocalAssistant {
         p.push_str(TOOLS_BLOCK);
         p.push_str("\n\n");
         p.push_str(SYSTEM_PROMPT);
-        if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
-            p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
+        let prior_is_explicit = self.last_origin.as_deref().is_some_and(|lo| !is_gps_origin(lo));
+        let use_prior_for_prompt = self.last_destination.is_some()
+            && prior_is_explicit
+            && (self.gps_origin.is_none() || is_prior_route_followup(user_text));
+        if use_prior_for_prompt {
+            if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+                p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
+            }
         } else if let Some(go) = &self.gps_origin {
             p.push_str(&format!("\nUser GPS nearest stop: \"{}\".", gps_label(go)));
+        } else if let (Some(lo), Some(ld)) = (&self.last_origin, &self.last_destination) {
+            p.push_str(&format!("\nPrior route: origin=\"{}\", destination=\"{}\".", gps_label(lo), gps_label(ld)));
         }
         p.push_str("<|im_end|>\n");
 
@@ -706,14 +738,15 @@ impl LocalAssistant {
             return None;
         }
         if o.eq_ignore_ascii_case(&d) || o.is_empty() {
-            if let Some(po) = self.last_origin.as_ref().or(self.gps_origin.as_ref()) {
-                o = po.clone();
+            if let Some(po) = self.live_fallback_origin(user_text) {
+                o = po;
             }
         } else if let Some(go) = &self.gps_origin {
             let lbl = gps_label(go);
-            if !lbl.is_empty()
-                && o.eq_ignore_ascii_case(lbl)
-                && !user_text.to_lowercase().contains(&lbl.to_lowercase())
+            let user_l = user_text.to_lowercase();
+            // Always upgrade a GPS-derived nearest stop label (or stale GPS label) to exact live @gps:lat,lon|label
+            if (!lbl.is_empty() && o.eq_ignore_ascii_case(lbl) && !user_l.contains(&lbl.to_lowercase()))
+                || is_gps_origin(&o)
             {
                 o = go.clone();
             }
@@ -820,18 +853,46 @@ impl LocalAssistant {
             if let Some(i) = lower.find(p) {
                 let d = clean_trailing_q(text[i + p.len()..].trim().trim_end_matches('?'));
                 return (
-                    self.last_origin.clone().or_else(|| self.gps_origin.clone()).unwrap_or_default(),
+                    self.live_fallback_origin(text).unwrap_or_default(),
                     d,
                 );
             }
         }
-        (self.last_origin.clone().or_else(|| self.gps_origin.clone()).unwrap_or_default(), text.trim_end_matches('?').to_string())
+        (self.live_fallback_origin(text).unwrap_or_default(), text.trim_end_matches('?').to_string())
     }
+}
+
+fn is_gps_origin(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("@gps:") || t.starts_with("My Location")
+}
+
+fn is_prior_route_followup(text: &str) -> bool {
+    let l = text.to_lowercase();
+    [
+        "how about",
+        "what about",
+        "kalo ke ",
+        "kalau ke ",
+        "gimana kalo",
+        "gimana kalau",
+        "dari situ",
+        "from there",
+        "instead",
+        "ganti tujuan",
+        "ganti ke ",
+        "ubah ke ",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
 }
 
 fn gps_label(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("@gps:") {
         rest.split_once('|').map(|(_, l)| l.trim()).filter(|l| !l.is_empty()).unwrap_or("My Location")
+    } else if let Some(inner) = s.strip_prefix("My Location (").and_then(|x| x.strip_suffix(')')) {
+        let t = inner.trim();
+        if t.is_empty() { "My Location" } else { t }
     } else {
         s
     }
@@ -1536,5 +1597,75 @@ mod tests {
         assert_eq!(reg_pass, reg_total, "Regression detected!");
         assert!(multi_pass >= multi_cases.len() - 1, "Too many multi-stop failures");
         assert_eq!(seat_pass, seat_total, "Seat-first eval failure!");
+    }
+
+    #[test]
+    fn test_gps_updates_without_clearing_chat() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-Q4_K_M.gguf");
+        let mut a = if gguf.is_file() {
+            LocalAssistant::with_model(Some(gguf), None)
+        } else {
+            LocalAssistant::new(None)
+        };
+
+        // 1. User starts at PIK 2 (Tokyo Riverside Selatan) and asks implicit-origin query
+        a.set_gps_origin("@gps:-6.0405,106.6928|Tokyo Riverside Selatan".to_string());
+        let t1 = a.ask(&router, "Mau ke velbak");
+        let r1 = t1.route.as_ref().expect("route 1");
+        assert_eq!(r1.status, "ok");
+        assert!(r1.origin.to_lowercase().contains("tokyo riverside"), "t1 origin={}", r1.origin);
+
+        // 2. User moves to Tanjung Duren WITHOUT clearing chat and asks "Mau ke pik 2"
+        a.set_gps_origin("@gps:-6.1745,106.7897|Tanjung Duren Arah Timur".to_string());
+        let t2 = a.ask(&router, "Mau ke pik 2");
+        let r2 = t2.route.as_ref().expect("route 2");
+        println!("Turn 2 (GPS moved, no clear): {} -> {} | {}", r2.origin, r2.destination, t2.reply);
+        assert_eq!(r2.status, "ok");
+        assert!(
+            r2.origin.to_lowercase().contains("tanjung duren"),
+            "Expected live GPS Tanjung Duren, got stale origin: {}",
+            r2.origin
+        );
+
+        // 3. Simulate app restart restoring persisted chat where origin lost @gps: prefix ("My Location (Tokyo Riverside Selatan)")
+        a.last_origin = Some("My Location (Tokyo Riverside Selatan)".to_string());
+        a.base_origin = Some("My Location (Tokyo Riverside Selatan)".to_string());
+        a.last_destination = Some("Velbak".to_string());
+        a.set_gps_origin("@gps:-6.1745,106.7897|Tanjung Duren Arah Timur".to_string());
+        let t3 = a.ask(&router, "Mau ke pik 2");
+        let r3 = t3.route.as_ref().expect("route 3");
+        println!("Turn 3 (Restored My Location + live GPS): {} -> {}", r3.origin, r3.destination);
+        assert_eq!(r3.status, "ok");
+        assert!(
+            r3.origin.to_lowercase().contains("tanjung duren"),
+            "Expected restored GPS origin to refresh to Tanjung Duren, got: {}",
+            r3.origin
+        );
+
+        // 4. Explicit prior route ("dari Blok M ke Kemang") + live GPS at Tanjung Duren:
+        //    - explicit follow-up ("kalo ke manggarai?") keeps Blok M
+        //    - fresh implicit query ("Mau ke pik 2") uses live GPS Tanjung Duren
+        let t4a = a.ask(&router, "dari Blok M ke Kemang");
+        assert_eq!(t4a.route.as_ref().unwrap().status, "ok");
+        let t4b = a.ask(&router, "kalo ke manggarai?");
+        let r4b = t4b.route.as_ref().expect("route 4b");
+        println!("Turn 4b (explicit follow-up): {} -> {}", r4b.origin, r4b.destination);
+        assert_eq!(r4b.status, "ok");
+        assert!(r4b.origin.to_lowercase().contains("blok m"), "Follow-up should keep Blok M, got: {}", r4b.origin);
+
+        let t4c = a.ask(&router, "Mau ke pik 2");
+        let r4c = t4c.route.as_ref().expect("route 4c");
+        println!("Turn 4c (fresh implicit query with live GPS): {} -> {}", r4c.origin, r4c.destination);
+        assert_eq!(r4c.status, "ok");
+        assert!(
+            r4c.origin.to_lowercase().contains("tanjung duren"),
+            "Fresh implicit query should use live GPS Tanjung Duren, got: {}",
+            r4c.origin
+        );
     }
 }

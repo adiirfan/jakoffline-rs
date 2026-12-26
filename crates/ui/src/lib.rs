@@ -514,16 +514,29 @@ impl JakApp {
                                 }
                             }
                             AiReq::SetGpsOrigin(stop_name) => {
-                                assistant.gps_origin = Some(stop_name);
+                                assistant.set_gps_origin(stop_name);
                             }
                             AiReq::RestoreRoute(r) => {
                                 if r.status == "ok" && !r.options.is_empty() {
-                                    assistant.base_origin = Some(r.origin.clone());
+                                    // If the restored route came from a previous GPS session ("My Location (...)"),
+                                    // prefer the live gps_origin if already locked so stale coordinates never stick!
+                                    let restored_orig = if r.origin.starts_with("My Location") {
+                                        assistant.gps_origin.clone().unwrap_or_else(|| r.origin.clone())
+                                    } else {
+                                        r.origin.clone()
+                                    };
+                                    assistant.base_origin = Some(restored_orig.clone());
                                     assistant.base_destination = Some(r.destination.clone());
-                                    assistant.last_origin = Some(r.origin.clone());
+                                    assistant.last_origin = Some(restored_orig);
                                     assistant.last_destination = Some(r.destination.clone());
                                     assistant.base_waypoints = if r.waypoints.len() >= 3 {
-                                        Some(r.waypoints.clone())
+                                        let mut wps = r.waypoints.clone();
+                                        if wps[0].starts_with("My Location") {
+                                            if let Some(go) = &assistant.gps_origin {
+                                                wps[0] = go.clone();
+                                            }
+                                        }
+                                        Some(wps)
                                     } else {
                                         None
                                     };
