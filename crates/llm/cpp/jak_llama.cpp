@@ -13,12 +13,211 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+struct QMatI8 {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    std::vector<float> scales;
+    std::vector<int8_t> qdata;
+    std::vector<float> bias;
+};
+
+struct MedusaSidecar {
+    bool loaded = false;
+    uint32_t hidden_dim = 0;
+    uint32_t num_heads = 0;
+    bool chained = false;
+    bool is_mlp = false;
+    uint32_t bottleneck = 0;
+    std::vector<int32_t> vocab_ids;
+    std::vector<QMatI8> w1;   // [num_heads] (or proj if !is_mlp)
+    std::vector<QMatI8> w2;   // [num_heads] (only if is_mlp)
+    QMatI8 head;              // [vocab_size x hidden_dim]
+};
+
+static bool read_qmat_i8(std::ifstream & f, QMatI8 & m) {
+    uint32_t rows = 0, cols = 0, has_bias = 0;
+    f.read((char *) &rows, 4);
+    f.read((char *) &cols, 4);
+    if (!f || rows == 0 || cols == 0 || rows > 65536 || cols > 8192) return false;
+    m.rows = rows;
+    m.cols = cols;
+    m.scales.resize(rows);
+    m.qdata.resize((size_t) rows * cols);
+    f.read((char *) m.scales.data(), (std::streamsize) (rows * sizeof(float)));
+    f.read((char *) m.qdata.data(), (std::streamsize) ((size_t) rows * cols));
+    f.read((char *) &has_bias, 4);
+    if (!f) return false;
+    if (has_bias) {
+        m.bias.resize(rows);
+        f.read((char *) m.bias.data(), (std::streamsize) (rows * sizeof(float)));
+        if (!f) return false;
+    } else {
+        m.bias.clear();
+    }
+    return true;
+}
+
+static bool load_medusa_sidecar(const std::string & path, MedusaSidecar & out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char magic[4] = {};
+    uint32_t ver = 0, hdim = 0, nheads = 0, flags = 0, bn = 0, vsz = 0;
+    f.read(magic, 4);
+    f.read((char *) &ver, 4);
+    f.read((char *) &hdim, 4);
+    f.read((char *) &nheads, 4);
+    f.read((char *) &flags, 4);
+    f.read((char *) &bn, 4);
+    f.read((char *) &vsz, 4);
+    if (!f || std::memcmp(magic, "JMED", 4) != 0 || ver != 1 || nheads == 0 || nheads > 5 || vsz == 0) {
+        return false;
+    }
+    MedusaSidecar m;
+    m.hidden_dim = hdim;
+    m.num_heads = nheads;
+    m.chained = (flags & 1u) != 0;
+    m.is_mlp = (flags & 2u) != 0;
+    m.bottleneck = bn;
+    m.vocab_ids.resize(vsz);
+    f.read((char *) m.vocab_ids.data(), (std::streamsize) (vsz * sizeof(int32_t)));
+    if (!f) return false;
+    m.w1.resize(nheads);
+    if (m.is_mlp) {
+        m.w2.resize(nheads);
+        for (uint32_t k = 0; k < nheads; ++k) {
+            if (!read_qmat_i8(f, m.w1[k]) || !read_qmat_i8(f, m.w2[k])) return false;
+        }
+    } else {
+        for (uint32_t k = 0; k < nheads; ++k) {
+            if (!read_qmat_i8(f, m.w1[k])) return false;
+        }
+    }
+    if (!read_qmat_i8(f, m.head)) return false;
+    m.loaded = true;
+    out = std::move(m);
+    JAK_LOG("loaded Medusa-MTP sidecar: %s (K=%u, %s, vocab=%u)",
+            path.c_str(), out.num_heads, out.is_mlp ? (out.chained ? "chained_mlp" : "parallel_mlp") : "res1",
+            (unsigned) out.vocab_ids.size());
+    return true;
+}
+
+static inline int32_t dot_i8(const int8_t * a, const int8_t * b, uint32_t n) {
+#if defined(__aarch64__)
+    int32x4_t acc = vdupq_n_s32(0);
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        int8x16_t va = vld1q_s8(a + i);
+        int8x16_t vb = vld1q_s8(b + i);
+        int16x8_t p0 = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+        int16x8_t p1 = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+        acc = vpadalq_s16(acc, p0);
+        acc = vpadalq_s16(acc, p1);
+    }
+    int32_t sum = vaddvq_s32(acc);
+    for (; i < n; ++i) sum += (int32_t) a[i] * (int32_t) b[i];
+    return sum;
+#else
+    int32_t sum = 0;
+    for (uint32_t i = 0; i < n; ++i) sum += (int32_t) a[i] * (int32_t) b[i];
+    return sum;
+#endif
+}
+
+static float quantize_vec_i8(const float * x, uint32_t n, int8_t * qout) {
+    float amax = 1e-8f;
+    for (uint32_t i = 0; i < n; ++i) {
+        float ax = std::fabs(x[i]);
+        if (ax > amax) amax = ax;
+    }
+    float sc = amax / 127.0f;
+    float inv = 127.0f / amax;
+    for (uint32_t i = 0; i < n; ++i) {
+        int v = (int) std::lrintf(x[i] * inv);
+        if (v > 127) v = 127;
+        else if (v < -127) v = -127;
+        qout[i] = (int8_t) v;
+    }
+    return sc;
+}
+
+static void qmat_matvec_i8(const QMatI8 & m, const int8_t * qx, float x_scale, float * out) {
+    const uint32_t rows = m.rows, cols = m.cols;
+    const bool has_b = !m.bias.empty();
+    for (uint32_t r = 0; r < rows; ++r) {
+        int32_t dp = dot_i8(m.qdata.data() + (size_t) r * cols, qx, cols);
+        float v = (float) dp * (m.scales[r] * x_scale);
+        if (has_b) v += m.bias[r];
+        out[r] = v;
+    }
+}
+
+// Predict K lookahead token IDs [t+2 .. t+1+K] from final post-RMSNorm hidden state `h_in`.
+// Reads the shared 4 MB W_head matrix ONCE across all K heads for 4x lower RAM bandwidth!
+static void medusa_predict_k(const MedusaSidecar & m, const float * h_in, llama_token * out_toks) {
+    const uint32_t D = m.hidden_dim;
+    const uint32_t K = m.num_heads;
+    std::vector<float> cur(h_in, h_in + D);
+    std::vector<float> tmp(m.is_mlp ? std::max(D, m.bottleneck) : D);
+    std::vector<int8_t> qtmp(std::max(D, m.bottleneck));
+
+    std::vector<std::vector<int8_t>> qhs(K, std::vector<int8_t>(D));
+    std::vector<float> h_scales(K, 1.0f);
+
+    for (uint32_t k = 0; k < K; ++k) {
+        const float * inp = m.chained ? cur.data() : h_in;
+        float sc_in = quantize_vec_i8(inp, D, qtmp.data());
+        if (m.is_mlp) {
+            qmat_matvec_i8(m.w1[k], qtmp.data(), sc_in, tmp.data());
+            for (uint32_t i = 0; i < m.bottleneck; ++i) {
+                float v = tmp[i];
+                tmp[i] = v / (1.0f + std::exp(-v)); // SiLU
+            }
+            float sc_mid = quantize_vec_i8(tmp.data(), m.bottleneck, qtmp.data());
+            std::vector<float> delta(D);
+            qmat_matvec_i8(m.w2[k], qtmp.data(), sc_mid, delta.data());
+            for (uint32_t i = 0; i < D; ++i) cur[i] = inp[i] + delta[i];
+        } else {
+            qmat_matvec_i8(m.w1[k], qtmp.data(), sc_in, tmp.data());
+            for (uint32_t i = 0; i < D; ++i) {
+                float v = tmp[i];
+                cur[i] = inp[i] + (v / (1.0f + std::exp(-v)));
+            }
+        }
+        h_scales[k] = quantize_vec_i8(cur.data(), D, qhs[k].data());
+    }
+
+    // Single pass over shared W_head for all K heads!
+    const uint32_t V = m.head.rows;
+    float best_val[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+    uint32_t best_idx[5] = {0, 0, 0, 0, 0};
+    for (uint32_t r = 0; r < V; ++r) {
+        const int8_t * wrow = m.head.qdata.data() + (size_t) r * D;
+        const float wsc = m.head.scales[r];
+        for (uint32_t k = 0; k < K; ++k) {
+            float score = (float) dot_i8(wrow, qhs[k].data(), D) * wsc;
+            if (score > best_val[k]) {
+                best_val[k] = score;
+                best_idx[k] = r;
+            }
+        }
+    }
+    for (uint32_t k = 0; k < K; ++k) {
+        out_toks[k] = (llama_token) m.vocab_ids[best_idx[k]];
+    }
+}
 
 struct JakLlamaHandle {
     llama_model * model = nullptr;
@@ -31,6 +230,9 @@ struct JakLlamaHandle {
     std::string cached_prefix;
     int cached_n_tokens = 0;
     std::vector<uint8_t> cached_state;
+    // Reusable per-step snapshot buffer for fast lossless speculative rollback + Medusa-MTP sidecar
+    std::vector<uint8_t> scratch_state;
+    MedusaSidecar medusa;
 };
 
 static std::once_flag g_backend_once;
@@ -203,6 +405,16 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
             continue;
         }
 
+        // Optional Medusa-MTP sidecar (opt-in via JAK_MEDUSA_BIN; skipped on CPU+FP16 by default
+        // because 248K-vocab all_logits + 20 MB state snapshot outweighs batch=5 gain on mobile CPUs).
+        MedusaSidecar medusa;
+        {
+            const char * env_med = std::getenv("JAK_MEDUSA_BIN");
+            if (env_med && env_med[0] != '\0') {
+                load_medusa_sidecar(env_med, medusa);
+            }
+        }
+
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = (uint32_t) ctx_sz;
         cparams.n_batch = 512;
@@ -210,6 +422,10 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
         cparams.n_threads = threads;
         cparams.n_threads_batch = threads;
         cparams.no_perf = true;
+        if (medusa.loaded) {
+            cparams.embeddings = true;
+            cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        }
         if (att.label == "OpenCL") {
             // Adreno 6xx Flash Attention (DK=256) triggers KGSL cmdbuf aborts; standard attention is fast & rock-solid.
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -237,7 +453,9 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
         h->n_ctx = (int) cparams.n_ctx;
         h->n_batch = (int) cparams.n_batch;
         h->backend_name = att.label;
-        JAK_LOG("llama READY on backend=%s (n_ctx=%d threads=%d)", att.label.c_str(), h->n_ctx, threads);
+        h->medusa = std::move(medusa);
+        JAK_LOG("llama READY on backend=%s (n_ctx=%d threads=%d medusa=%u)",
+                att.label.c_str(), h->n_ctx, threads, h->medusa.loaded ? h->medusa.num_heads : 0u);
         return h;
     }
 
@@ -669,8 +887,34 @@ int jak_llama_complete(
         int limit = std::min(max_tokens > 0 ? max_tokens : 40, h->n_ctx - n_prompt - 4);
         int cur_pos = n_prompt;
         const int n_vocab = llama_vocab_n_tokens(vocab);
+        const int n_embd = llama_model_n_embd(h->model);
         llama_token cur_tok = llama_sampler_sample(h->smpl, h->ctx, -1);
 
+        auto save_scratch_snap = [&]() -> bool {
+            size_t sz = llama_state_seq_get_size(h->ctx, 0);
+            if (sz == 0 || sz > 64u * 1024u * 1024u) return false;
+            h->scratch_state.resize(sz);
+            size_t got = llama_state_seq_get_data(h->ctx, h->scratch_state.data(), sz, 0);
+            if (got == 0) return false;
+            h->scratch_state.resize(got);
+            return true;
+        };
+        auto restore_scratch_snap = [&]() -> bool {
+            if (h->scratch_state.empty()) return false;
+            llama_memory_clear(llama_get_memory(h->ctx), true);
+            return llama_state_seq_set_data(h->ctx, h->scratch_state.data(), h->scratch_state.size(), 0) > 0;
+        };
+
+        std::vector<float> cur_emb;
+        auto capture_emb_ith = [&](int32_t ith) {
+            cur_emb.clear();
+            if (!h->medusa.loaded || (int) h->medusa.hidden_dim != n_embd) return;
+            const float * e = llama_get_embeddings_ith(h->ctx, ith);
+            if (e) cur_emb.assign(e, e + n_embd);
+        };
+        capture_emb_ith(-1);
+
+        // Tier 1: 1-Shot Whole-Line Prompt-Lookup Speculative Verification (ZERO snapshot overhead on 100% hit!)
         if (cur_tok >= 0 && !llama_vocab_is_eog(vocab, cur_tok)) {
             auto draft = build_compact_line_draft_ll(vocab, user_text_only, gps_stop, prior_o, prior_d, cur_tok,
                                                      std::min(limit, 24));
@@ -706,10 +950,12 @@ int jak_llama_complete(
                     if (done_now) {
                         cur_tok = -1; // 100% done in 2 batched llama_decode calls!
                     } else if (accepted == L) {
+                        capture_emb_ith(L - 1);
                         cur_pos += L;
                         cur_tok = next_tok;
                     } else {
-                        // Partial mismatch with remaining tokens: restore clean prefix snapshot and replay exact accepted prefix!
+                        // Capture exact hidden state at accepted - 1 for Medusa BEFORE rollback!
+                        capture_emb_ith(accepted - 1);
                         int base_pos = 0;
                         bool restored = false;
                         if (used_prefix_cache && !h->cached_state.empty()) {
@@ -735,6 +981,88 @@ int jak_llama_complete(
                         }
                     }
                 }
+            }
+        }
+
+        // Tier 2: 4-Head Medusa-MTP Speculative Verification (5 tokens/verify call!)
+        int medusa_steps = 0, medusa_acc_tot = 0;
+        if (h->medusa.loaded && !cur_emb.empty()) {
+            const int K = (int) h->medusa.num_heads;
+            for (int mstep = 0; mstep < limit && cur_tok >= 0 && !cur_emb.empty() && cur_pos + K + 1 < h->n_ctx - 4; ++mstep) {
+                if (llama_vocab_is_eog(vocab, cur_tok)) { cur_tok = -1; break; }
+                llama_token md_toks[6];
+                md_toks[0] = cur_tok;
+                medusa_predict_k(h->medusa, cur_emb.data(), md_toks + 1);
+                int eff_L = 1;
+                for (int j = 1; j <= K; ++j) {
+                    md_toks[eff_L++] = md_toks[j];
+                    if (llama_vocab_is_eog(vocab, md_toks[j])) break;
+                    if (ll_tok_str(vocab, md_toks[j]).find('\n') != std::string::npos) break;
+                }
+                if (eff_L < 2) break;
+                bool have_snap = save_scratch_snap();
+                if (!have_snap || !decode_tokens_all_logits(h->ctx, md_toks, eff_L, cur_pos)) {
+                    break;
+                }
+                int accepted = 1;
+                llama_token next_tok = -1;
+                for (int j = 0; j < eff_L; ++j) {
+                    llama_token pj = greedy_argmax_ith(h->ctx, n_vocab, j);
+                    next_tok = pj;
+                    if (j + 1 < eff_L) {
+                        if (pj == md_toks[j + 1]) accepted = j + 2;
+                        else break;
+                    }
+                }
+                medusa_steps += 1;
+                medusa_acc_tot += accepted;
+                bool hit_stop = false;
+                for (int j = 0; j < accepted; ++j) {
+                    if (llama_vocab_is_eog(vocab, md_toks[j])) { hit_stop = true; break; }
+                    std::string ps = ll_tok_str(vocab, md_toks[j]);
+                    size_t nl = ps.find('\n');
+                    if (nl != std::string::npos) {
+                        if (nl > 0) out.append(ps.data(), nl);
+                        hit_stop = true;
+                        break;
+                    }
+                    out.append(ps);
+                }
+                if (hit_stop || out.find("<|im_end|>") != std::string::npos) {
+                    size_t ep = out.find("<|im_end|>");
+                    if (ep != std::string::npos) out.resize(ep);
+                    cur_tok = -1;
+                    break;
+                }
+                bool done_now = (next_tok < 0 || llama_vocab_is_eog(vocab, next_tok));
+                if (!done_now) {
+                    std::string ns = ll_tok_str(vocab, next_tok);
+                    size_t nl = ns.find('\n');
+                    if (nl != std::string::npos) {
+                        if (nl > 0) out.append(ns.data(), nl);
+                        done_now = true;
+                    }
+                }
+                if (done_now) {
+                    cur_tok = -1;
+                    break;
+                }
+                capture_emb_ith(accepted - 1);
+                if (accepted == eff_L) {
+                    cur_pos += eff_L;
+                    cur_tok = next_tok;
+                } else {
+                    if (!restore_scratch_snap() || !decode_tokens_at(h->ctx, h->n_batch, md_toks, accepted, cur_pos)) {
+                        cur_tok = -1;
+                        break;
+                    }
+                    cur_pos += accepted;
+                    cur_tok = next_tok;
+                }
+            }
+            if (medusa_steps > 0) {
+                JAK_LOG("medusa steps=%d accepted=%d (%.2f tok/step)",
+                        medusa_steps, medusa_acc_tot, (double) medusa_acc_tot / medusa_steps);
             }
         }
 

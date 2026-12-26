@@ -217,8 +217,11 @@ struct JakCoreMLHandle {
     MLFeatureValue * zero_conv[kMaxChunks] = {};
     MLFeatureValue * zero_rec[kMaxChunks] = {};
 
-    // Standalone 16K SRAM-resident lm_head + reusable feature providers
+    // Standalone 8K SRAM-resident lm_head + optional multifunction Medusa-MTP & batch verify heads
+    int medusa_heads = 0;
     MLModel * lm_head = nil;
+    MLModel * lm_head_medusa = nil;
+    MLModel * lm_head_verify = nil;
     NSSet<NSString *> * body_names_s1 = nil;
     NSSet<NSString *> * body_names_masked = nil;
     NSSet<NSString *> * head_names = nil;
@@ -613,6 +616,74 @@ static bool run_lm_head(JakCoreMLHandle * h, MLFeatureValue * last_hidden_fv, in
     return true;
 }
 
+static bool run_lm_head_medusa(
+    JakCoreMLHandle * h,
+    MLFeatureValue * last_hidden_fv,
+    int S,
+    int valid_len,
+    int32_t * out_toks,
+    int out_n
+) {
+    if (!h->lm_head_medusa || out_n < 1) return false;
+    MLFeatureValue * head_in = last_hidden_fv;
+    if (S > 1) {
+        MLMultiArray * src = last_hidden_fv.multiArrayValue;
+        if (!src) return false;
+        const NSInteger s_row = src.strides[1].integerValue;
+        const int target_idx = std::max(0, std::min(valid_len - 1, S - 1));
+        [src getBytesWithHandler:^(const void * srcBytes, NSInteger srcSize) {
+            (void) srcSize;
+            const uint16_t * srcRow = ((const uint16_t *) srcBytes) + (size_t) target_idx * (size_t) s_row;
+            std::memcpy(h->arr_head_in.dataPointer, srcRow, kHidden * sizeof(uint16_t));
+        }];
+        head_in = h->fv_head_in;
+    }
+    [h->head_feat setHidden:head_in names:h->head_names];
+    NSError * err = nil;
+    id<MLFeatureProvider> hout = [h->lm_head_medusa predictionFromFeatures:h->head_feat error:&err];
+    if (!hout || err) return false;
+    MLFeatureValue * tok_fv = [hout featureValueForName:@"next_token"];
+    MLMultiArray * tok_arr = tok_fv ? tok_fv.multiArrayValue : nil;
+    if (!tok_arr || tok_arr.count < out_n) return false;
+    const int32_t * raw_ptr = (const int32_t *) tok_arr.dataPointer;
+    for (int i = 0; i < out_n; ++i) {
+        int32_t raw_id = raw_ptr[i];
+        if (!h->vocab_map.empty() && raw_id >= 0 && (size_t) raw_id < h->vocab_map.size()) {
+            out_toks[i] = (int32_t) h->vocab_map[(size_t) raw_id];
+        } else {
+            out_toks[i] = raw_id;
+        }
+    }
+    return true;
+}
+
+static bool run_lm_head_verify_batch(
+    JakCoreMLHandle * h,
+    MLFeatureValue * hidden_fv,
+    int S,
+    int32_t * out_toks,
+    int out_n
+) {
+    if (!h->lm_head_verify || S != h->medusa_heads + 1 || out_n < 1 || out_n > S) return false;
+    [h->head_feat setHidden:hidden_fv names:h->head_names];
+    NSError * err = nil;
+    id<MLFeatureProvider> hout = [h->lm_head_verify predictionFromFeatures:h->head_feat error:&err];
+    if (!hout || err) return false;
+    MLFeatureValue * tok_fv = [hout featureValueForName:@"next_token"];
+    MLMultiArray * tok_arr = tok_fv ? tok_fv.multiArrayValue : nil;
+    if (!tok_arr || tok_arr.count < out_n) return false;
+    const int32_t * raw_ptr = (const int32_t *) tok_arr.dataPointer;
+    for (int i = 0; i < out_n; ++i) {
+        int32_t raw_id = raw_ptr[i];
+        if (!h->vocab_map.empty() && raw_id >= 0 && (size_t) raw_id < h->vocab_map.size()) {
+            out_toks[i] = (int32_t) h->vocab_map[(size_t) raw_id];
+        } else {
+            out_toks[i] = raw_id;
+        }
+    }
+    return true;
+}
+
 struct StepStats {
     int prefill_toks = 0;
     int prefill_calls = 0;
@@ -621,6 +692,8 @@ struct StepStats {
     double decode_ms = 0.0;
     int head_calls = 0;
     double head_ms = 0.0;
+    int medusa_steps = 0;
+    int medusa_accepted = 0;
 };
 
 // Helper: lowercase ASCII string for prompt-lookup speculative drafting
@@ -822,7 +895,7 @@ static std::vector<llama_token> build_compact_line_draft(
     }
 
     // 2. Standard explicit `dari X ke Y` / `from X to Y`
-    for (const char * sep : {" ke ", " to ", " -> ", " → "}) {
+    for (const char * sep : {" ke ", " go to ", " to ", " -> ", " → "}) {
         size_t p = u_low.find(sep);
         if (p != std::string::npos && p > 0) {
             std::string left = strip_origin_lead(u_clean.substr(0, p));
@@ -985,7 +1058,10 @@ static bool feed_tokens_batched(
     __strong MLFeatureValue ** cur_conv,
     __strong MLFeatureValue ** cur_rec,
     int32_t * out_last_argmax,
-    StepStats * stats
+    StepStats * stats,
+    __strong MLFeatureValue ** out_last_hidden = nullptr,
+    int * out_last_S = nullptr,
+    int * out_last_valid = nullptr
 ) {
     if (n_toks <= 0) return true;
 
@@ -1003,7 +1079,17 @@ static bool feed_tokens_batched(
             }
             int S = h->slot_sizes[slot];
             bool is_last = (i + S == n_toks);
-            if (!step_batch(h, slot, toks + i, S, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
+            if (is_last && out_last_hidden) {
+                if (!step_batch_raw(h, slot, toks + i, S, cur_pos, cur_conv, cur_rec, out_last_hidden, stats, false)) return false;
+                if (out_last_S) *out_last_S = S;
+                if (out_last_valid) *out_last_valid = S;
+                if (out_last_argmax) {
+                    auto th0 = std::chrono::steady_clock::now();
+                    if (!run_lm_head(h, *out_last_hidden, S, S, out_last_argmax)) return false;
+                    auto th1 = std::chrono::steady_clock::now();
+                    if (stats) { stats->head_calls += 1; stats->head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count(); }
+                }
+            } else if (!step_batch(h, slot, toks + i, S, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
                 return false;
             }
             cur_pos += S;
@@ -1055,7 +1141,17 @@ static bool feed_tokens_batched(
             // Fall back to S=1 for remaining tokens
             while (i < n_toks) {
                 bool is_last = (i + 1 == n_toks);
-                if (!step_batch(h, 0, toks + i, 1, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
+                if (is_last && out_last_hidden) {
+                    if (!step_batch_raw(h, 0, toks + i, 1, cur_pos, cur_conv, cur_rec, out_last_hidden, stats, false)) return false;
+                    if (out_last_S) *out_last_S = 1;
+                    if (out_last_valid) *out_last_valid = 1;
+                    if (out_last_argmax) {
+                        auto th0 = std::chrono::steady_clock::now();
+                        if (!run_lm_head(h, *out_last_hidden, 1, 1, out_last_argmax)) return false;
+                        auto th1 = std::chrono::steady_clock::now();
+                        if (stats) { stats->head_calls += 1; stats->head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count(); }
+                    }
+                } else if (!step_batch(h, 0, toks + i, 1, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
                     return false;
                 }
                 cur_pos += 1;
@@ -1064,7 +1160,17 @@ static bool feed_tokens_batched(
             return true;
         }
         bool is_last = (i + take == n_toks);
-        if (!step_batch(h, slot, toks + i, take, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
+        if (is_last && out_last_hidden) {
+            if (!step_batch_raw(h, slot, toks + i, take, cur_pos, cur_conv, cur_rec, out_last_hidden, stats, false)) return false;
+            if (out_last_S) *out_last_S = h->slot_sizes[slot];
+            if (out_last_valid) *out_last_valid = take;
+            if (out_last_argmax) {
+                auto th0 = std::chrono::steady_clock::now();
+                if (!run_lm_head(h, *out_last_hidden, h->slot_sizes[slot], take, out_last_argmax)) return false;
+                auto th1 = std::chrono::steady_clock::now();
+                if (stats) { stats->head_calls += 1; stats->head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count(); }
+            }
+        } else if (!step_batch(h, slot, toks + i, take, cur_pos, cur_conv, cur_rec, is_last ? out_last_argmax : nullptr, stats, false)) {
             return false;
         }
         cur_pos += take;
@@ -1096,10 +1202,12 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                     NSNumber * ms = meta[@"max_seq"];
                     NSNumber * mp = meta[@"masked_prefill"];
                     NSNumber * cp = meta[@"compact_protocol"];
+                    NSNumber * mh = meta[@"medusa_heads"];
                     if (nc && nc.intValue >= 1 && nc.intValue <= kMaxChunks) h->num_chunks = nc.intValue;
                     if (ms && ms.intValue >= 128 && ms.intValue <= 2048) h->max_seq = ms.intValue;
                     if (mp) h->masked_prefill = mp.boolValue;
                     if (cp) h->compact_protocol = cp.boolValue;
+                    if (mh && mh.intValue >= 1 && mh.intValue <= 5) h->medusa_heads = mh.intValue;
                     NSArray * cmeta = meta[@"chunks"];
                     if ([cmeta isKindOfClass:[NSArray class]]) {
                         for (int c = 0; c < h->num_chunks && c < (int) cmeta.count; ++c) {
@@ -1196,6 +1304,9 @@ void * jak_coreml_load(const char * bundle_dir_c) {
             const int n_req = (int) req_sizes.size();
             MLModel * __strong loaded_models[kMaxChunks][kMaxBatchSlots] = {};
             __block MLModel * loaded_head = nil;
+            __block MLModel * loaded_medusa = nil;
+            __block MLModel * loaded_verify = nil;
+            const int mh_count = h->medusa_heads;
             dispatch_group_t grp = dispatch_group_create();
             dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
 
@@ -1230,6 +1341,7 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                     @autoreleasepool {
                         MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
                         cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                        if (mh_count > 0) cfg.functionName = @"single";
                         NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
                         NSError * err = nil;
                         MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
@@ -1240,6 +1352,33 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                         }
                     }
                 });
+                if (mh_count > 0) {
+                    std::string med_fn = "medusa" + std::to_string(mh_count);
+                    std::string ver_fn = "verify_s" + std::to_string(mh_count + 1);
+                    dispatch_group_async(grp, q, ^{
+                        @autoreleasepool {
+                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                            cfg.functionName = [NSString stringWithUTF8String:med_fn.c_str()];
+                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
+                            NSError * err = nil;
+                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+                            if (model && !err) loaded_medusa = model;
+                            else COREML_LOG("Medusa head %s load skipped: %s", med_fn.c_str(), err ? err.localizedDescription.UTF8String : "?");
+                        }
+                    });
+                    dispatch_group_async(grp, q, ^{
+                        @autoreleasepool {
+                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                            cfg.functionName = [NSString stringWithUTF8String:ver_fn.c_str()];
+                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
+                            NSError * err = nil;
+                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+                            if (model && !err) loaded_verify = model;
+                        }
+                    });
+                }
             }
             dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
 
@@ -1272,6 +1411,9 @@ void * jak_coreml_load(const char * bundle_dir_c) {
             }
             h->num_slots = (int) active_sizes.size();
             h->lm_head = loaded_head;
+            h->lm_head_medusa = loaded_medusa;
+            h->lm_head_verify = loaded_verify;
+            if (!h->lm_head_medusa) h->medusa_heads = 0;
             if (!h->lm_head) {
                 munmap(h->embed_mmap, h->embed_mmap_size);
                 close(h->embed_fd);
@@ -1349,9 +1491,9 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                 if (!slots_str.empty()) slots_str += ",";
                 slots_str += std::to_string(h->slot_sizes[s]);
             }
-            COREML_LOG("CoreML v%d ANE READY on backend=%s (%d chunk%s, masked=%d, compact=%d, batch=[%s], head_vocab=%zu, max_seq=%d)",
+            COREML_LOG("CoreML v%d ANE READY on backend=%s (%d chunk%s, masked=%d, compact=%d, medusa=%d, batch=[%s], head_vocab=%zu, max_seq=%d)",
                        h->compact_protocol ? 5 : 4, h->backend_name.c_str(), h->num_chunks, h->num_chunks == 1 ? "" : "s",
-                       h->masked_prefill ? 1 : 0, h->compact_protocol ? 1 : 0, slots_str.c_str(),
+                       h->masked_prefill ? 1 : 0, h->compact_protocol ? 1 : 0, h->medusa_heads, slots_str.c_str(),
                        h->vocab_map.empty() ? (size_t) h->embed_vocab : h->vocab_map.size(), h->max_seq);
             return h;
         }
@@ -1537,8 +1679,32 @@ int jak_coreml_complete(
 
         StepStats stats;
         int32_t next_tok = -1;
-        if (!feed_tokens_batched(h, to_feed.data(), (int) to_feed.size(), cur_pos, cur_conv, cur_rec, &next_tok, &stats)) {
-            return -3;
+        MLFeatureValue * prefill_hidden = nil;
+        int prefill_last_S = 1;
+        int prefill_last_valid = 1;
+        int32_t medusa_draft[6] = {};
+        int medusa_draft_len = 0;
+        const bool use_medusa = (compact_mode && h->lm_head_medusa != nil && h->medusa_heads >= 1 && h->masked_prefill);
+
+        if (use_medusa) {
+            if (!feed_tokens_batched(h, to_feed.data(), (int) to_feed.size(), cur_pos, cur_conv, cur_rec,
+                                     nullptr, &stats, &prefill_hidden, &prefill_last_S, &prefill_last_valid)) {
+                return -3;
+            }
+            auto th0 = std::chrono::steady_clock::now();
+            if (run_lm_head_medusa(h, prefill_hidden, prefill_last_S, prefill_last_valid, medusa_draft, h->medusa_heads + 1)) {
+                next_tok = medusa_draft[0];
+                medusa_draft_len = h->medusa_heads + 1;
+            } else if (!run_lm_head(h, prefill_hidden, prefill_last_S, prefill_last_valid, &next_tok)) {
+                return -3;
+            }
+            auto th1 = std::chrono::steady_clock::now();
+            stats.head_calls += 1;
+            stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+        } else {
+            if (!feed_tokens_batched(h, to_feed.data(), (int) to_feed.size(), cur_pos, cur_conv, cur_rec, &next_tok, &stats)) {
+                return -3;
+            }
         }
 
         // Extract user_text / GPS / Prior context for lossless speculative drafting
@@ -1570,23 +1736,36 @@ int jak_coreml_complete(
         }
 
         // Fast path for Mode 3 (Compact 1-line protocol: `origin|dest[|flags]<|im_end|>`)
-        // Uses 1-shot whole-line lossless speculative verification -> ENTIRE query in 2 ANE calls!
+        // Tier 1: 1-shot whole-line prompt-lookup speculative verification (~85-90% of queries -> 2 ANE calls!)
+        // Tier 2: Fused 4-head Medusa-MTP fallback (~10-15% complex narratives/typos -> 5 tokens/verify call!)
         if (compact_mode) {
             std::string out;
             bool tried_spec = false;
             int max_spec_S = (h->masked_prefill && h->num_slots >= 2) ? h->slot_sizes[h->num_slots - 1] : 0;
+            // Find smallest masked slot >= medusa_heads + 1 (ideally S=5!)
+            int medusa_slot = -1;
+            if (use_medusa) {
+                const int want_S = h->medusa_heads + 1;
+                for (int s = 1; s < h->num_slots; ++s) {
+                    if (h->slot_sizes[s] >= want_S) {
+                        medusa_slot = s;
+                        break;
+                    }
+                }
+            }
 
             for (int step = 0; step < max_tokens && cur_pos < h->max_seq - 2; ++step) {
                 if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
                     break;
                 }
+
+                // Tier 1: 1-Shot Whole-Line Prompt Lookup
                 if (!tried_spec && max_spec_S >= 4) {
                     tried_spec = true;
                     auto draft = build_compact_line_draft(h->vocab, user_text_only, gps_stop, prior_o, prior_d, next_tok,
                                                           std::min(max_spec_S, h->max_seq - cur_pos));
                     if (draft.size() >= 2) {
                         const int L = (int) draft.size();
-                        // Pick SMALLEST masked slot >= L (e.g. L=8..10 -> s10, L=11..14 -> s14, L=15..22 -> s22!)
                         int use_slot = -1;
                         for (int s = 1; s < h->num_slots; ++s) {
                             if (h->slot_sizes[s] >= L && cur_pos + h->slot_sizes[s] <= h->max_seq) {
@@ -1607,22 +1786,41 @@ int jak_coreml_complete(
                                 int accepted = 1;
                                 int32_t final_next = -1;
                                 bool head_ok = true;
-                                for (int j = 0; j < L; ++j) {
+                                int32_t batch_preds[6] = {};
+                                bool used_batch_ver = (h->lm_head_verify != nil && h->slot_sizes[use_slot] == h->medusa_heads + 1);
+                                if (used_batch_ver) {
                                     auto th0 = std::chrono::steady_clock::now();
-                                    int32_t pj = -1;
-                                    if (!run_lm_head(h, hidden_out, h->slot_sizes[use_slot], j + 1, &pj)) {
-                                        head_ok = false;
-                                        break;
-                                    }
+                                    head_ok = run_lm_head_verify_batch(h, hidden_out, h->slot_sizes[use_slot], batch_preds, L);
                                     auto th1 = std::chrono::steady_clock::now();
                                     stats.head_calls += 1;
                                     stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
-                                    final_next = pj;
-                                    if (j + 1 < L) {
-                                        if (pj == (int32_t) draft[(size_t) (j + 1)]) {
-                                            accepted = j + 2;
-                                        } else {
+                                    if (head_ok) {
+                                        for (int j = 0; j < L; ++j) {
+                                            final_next = batch_preds[j];
+                                            if (j + 1 < L) {
+                                                if (batch_preds[j] == (int32_t) draft[(size_t) (j + 1)]) accepted = j + 2;
+                                                else break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (int j = 0; j < L; ++j) {
+                                        auto th0 = std::chrono::steady_clock::now();
+                                        int32_t pj = -1;
+                                        if (!run_lm_head(h, hidden_out, h->slot_sizes[use_slot], j + 1, &pj)) {
+                                            head_ok = false;
                                             break;
+                                        }
+                                        auto th1 = std::chrono::steady_clock::now();
+                                        stats.head_calls += 1;
+                                        stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                                        final_next = pj;
+                                        if (j + 1 < L) {
+                                            if (pj == (int32_t) draft[(size_t) (j + 1)]) {
+                                                accepted = j + 2;
+                                            } else {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1630,24 +1828,33 @@ int jak_coreml_complete(
                                     for (int j = 0; j < accepted; ++j) {
                                         out.append(token_to_str(h->vocab, (int32_t) draft[(size_t) j]));
                                     }
+                                    if (final_next < 0 || llama_vocab_is_eog(h->vocab, (llama_token) final_next)) {
+                                        break;
+                                    }
+                                    std::string fn_str = token_to_str(h->vocab, final_next);
+                                    size_t fn_nl = fn_str.find('\n');
+                                    if (fn_nl != std::string::npos) {
+                                        if (fn_nl > 0) out.append(fn_str.data(), fn_nl);
+                                        break;
+                                    }
+                                    // Prepare next Medusa draft directly from hidden_out[accepted - 1] before rollback!
+                                    medusa_draft_len = 0;
+                                    if (use_medusa && medusa_slot >= 1) {
+                                        auto th0 = std::chrono::steady_clock::now();
+                                        if (run_lm_head_medusa(h, hidden_out, h->slot_sizes[use_slot], accepted, medusa_draft, h->medusa_heads + 1)) {
+                                            medusa_draft[0] = final_next;
+                                            medusa_draft_len = h->medusa_heads + 1;
+                                        }
+                                        auto th1 = std::chrono::steady_clock::now();
+                                        stats.head_calls += 1;
+                                        stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                                    }
                                     if (accepted == L) {
-                                        // 100% FULL-LINE MATCH! Check if model already predicted <|im_end|>!
                                         cur_pos = pre_pos + L;
                                         next_tok = final_next;
-                                        if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
-                                            break;
-                                        }
                                         continue;
                                     } else {
-                                        // Partial match: if final_next is ALREADY EOG/newline, we're DONE without even replaying!
-                                        if (final_next < 0 || llama_vocab_is_eog(h->vocab, (llama_token) final_next)) {
-                                            break;
-                                        }
-                                        std::string fn_str = token_to_str(h->vocab, final_next);
-                                        if (fn_str.find('\n') != std::string::npos) {
-                                            break;
-                                        }
-                                        // Otherwise roll back SSM state to pre_pos and replay ONLY accepted tokens
+                                        // Roll back SSM state to pre_pos and replay ONLY accepted tokens
                                         for (int c = 0; c < h->num_chunks; ++c) {
                                             cur_conv[c] = pre_conv[c];
                                             cur_rec[c] = pre_rec[c];
@@ -1685,6 +1892,139 @@ int jak_coreml_complete(
                     }
                 }
 
+                // Tier 2: Fused 4-Head Medusa-MTP Speculative Verification (5 tokens/call!)
+                if (use_medusa && medusa_slot >= 1 && medusa_draft_len >= 2
+                    && medusa_draft[0] == next_tok
+                    && cur_pos + h->slot_sizes[medusa_slot] <= h->max_seq) {
+                    int L = medusa_draft_len;
+                    llama_token md_toks[6];
+                    md_toks[0] = (llama_token) medusa_draft[0];
+                    int eff_L = 1;
+                    for (int j = 1; j < L; ++j) {
+                        int32_t tj = medusa_draft[j];
+                        if (tj < 0) break;
+                        md_toks[eff_L++] = (llama_token) tj;
+                        if (llama_vocab_is_eog(h->vocab, (llama_token) tj)) break;
+                        std::string sj = token_to_str(h->vocab, tj);
+                        if (sj.find('\n') != std::string::npos) break;
+                    }
+                    if (eff_L >= 2) {
+                        const int pre_pos = cur_pos;
+                        MLFeatureValue * pre_conv[kMaxChunks] = {};
+                        MLFeatureValue * pre_rec[kMaxChunks] = {};
+                        for (int c = 0; c < h->num_chunks; ++c) {
+                            pre_conv[c] = cur_conv[c];
+                            pre_rec[c] = cur_rec[c];
+                        }
+                        MLFeatureValue * hidden_out = nil;
+                        if (step_batch_raw(h, medusa_slot, md_toks, eff_L, pre_pos, cur_conv, cur_rec, &hidden_out, &stats, true)) {
+                            int32_t preds[6] = {};
+                            bool head_ok = false;
+                            if (h->lm_head_verify != nil && h->slot_sizes[medusa_slot] == h->medusa_heads + 1) {
+                                auto th0 = std::chrono::steady_clock::now();
+                                head_ok = run_lm_head_verify_batch(h, hidden_out, h->slot_sizes[medusa_slot], preds, eff_L);
+                                auto th1 = std::chrono::steady_clock::now();
+                                stats.head_calls += 1;
+                                stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                            } else {
+                                head_ok = true;
+                                for (int j = 0; j < eff_L; ++j) {
+                                    auto th0 = std::chrono::steady_clock::now();
+                                    if (!run_lm_head(h, hidden_out, h->slot_sizes[medusa_slot], j + 1, &preds[j])) {
+                                        head_ok = false;
+                                        break;
+                                    }
+                                    auto th1 = std::chrono::steady_clock::now();
+                                    stats.head_calls += 1;
+                                    stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                                    if (j + 1 < eff_L && preds[j] != (int32_t) md_toks[j + 1]) break;
+                                }
+                            }
+                            if (head_ok) {
+                                int accepted = 1;
+                                int32_t final_next = preds[0];
+                                for (int j = 0; j < eff_L; ++j) {
+                                    final_next = preds[j];
+                                    if (j + 1 < eff_L) {
+                                        if (preds[j] == (int32_t) md_toks[j + 1]) {
+                                            accepted = j + 2;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                stats.medusa_steps += 1;
+                                stats.medusa_accepted += accepted;
+                                bool hit_stop = false;
+                                for (int j = 0; j < accepted; ++j) {
+                                    if (llama_vocab_is_eog(h->vocab, md_toks[j])) {
+                                        hit_stop = true;
+                                        break;
+                                    }
+                                    std::string pj_s = token_to_str(h->vocab, (int32_t) md_toks[j]);
+                                    size_t nl = pj_s.find('\n');
+                                    if (nl != std::string::npos) {
+                                        if (nl > 0) out.append(pj_s.data(), nl);
+                                        hit_stop = true;
+                                        break;
+                                    }
+                                    out.append(pj_s);
+                                }
+                                if (hit_stop || out.find("<|im_end|>") != std::string::npos) {
+                                    size_t ep = out.find("<|im_end|>");
+                                    if (ep != std::string::npos) out.resize(ep);
+                                    break;
+                                }
+                                if (final_next < 0 || llama_vocab_is_eog(h->vocab, (llama_token) final_next)) {
+                                    break;
+                                }
+                                std::string fn_s = token_to_str(h->vocab, final_next);
+                                size_t fn_nl = fn_s.find('\n');
+                                if (fn_nl != std::string::npos) {
+                                    if (fn_nl > 0) out.append(fn_s.data(), fn_nl);
+                                    break;
+                                }
+                                // Immediately draft next 5 tokens from hidden_out[accepted - 1]!
+                                medusa_draft_len = 0;
+                                {
+                                    auto th0 = std::chrono::steady_clock::now();
+                                    if (run_lm_head_medusa(h, hidden_out, h->slot_sizes[medusa_slot], accepted, medusa_draft, h->medusa_heads + 1)) {
+                                        medusa_draft[0] = final_next;
+                                        medusa_draft_len = h->medusa_heads + 1;
+                                    }
+                                    auto th1 = std::chrono::steady_clock::now();
+                                    stats.head_calls += 1;
+                                    stats.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                                }
+                                if (accepted == eff_L) {
+                                    cur_pos = pre_pos + eff_L;
+                                    next_tok = final_next;
+                                    continue;
+                                } else {
+                                    // Roll back SSM state to pre_pos and replay ONLY accepted tokens
+                                    for (int c = 0; c < h->num_chunks; ++c) {
+                                        cur_conv[c] = pre_conv[c];
+                                        cur_rec[c] = pre_rec[c];
+                                    }
+                                    int rslot = (accepted >= 2) ? medusa_slot : 0;
+                                    if (!step_batch_raw(h, rslot, md_toks, accepted, pre_pos,
+                                                        cur_conv, cur_rec, nullptr, &stats, true)) {
+                                        break;
+                                    }
+                                    cur_pos = pre_pos + accepted;
+                                    next_tok = final_next;
+                                    continue;
+                                }
+                            }
+                        }
+                        for (int c = 0; c < h->num_chunks; ++c) {
+                            cur_conv[c] = pre_conv[c];
+                            cur_rec[c] = pre_rec[c];
+                        }
+                    }
+                    medusa_draft_len = 0;
+                }
+
                 std::string piece_str = token_to_str(h->vocab, next_tok);
                 size_t nl = piece_str.find('\n');
                 if (nl != std::string::npos) {
@@ -1702,9 +2042,10 @@ int jak_coreml_complete(
                 }
             }
 
-            COREML_LOG("profile: prefill=%d toks/%d calls (%.1f ms) | decode=%d toks (%.1f ms) | head=%d calls (%.1f ms)",
+            COREML_LOG("profile: prefill=%d toks/%d calls (%.1f ms) | decode=%d toks (%.1f ms) | head=%d calls (%.1f ms) | medusa=%d steps/%d acc",
                        stats.prefill_toks, stats.prefill_calls, stats.prefill_ms,
-                       stats.decode_toks, stats.decode_ms, stats.head_calls, stats.head_ms);
+                       stats.decode_toks, stats.decode_ms, stats.head_calls, stats.head_ms,
+                       stats.medusa_steps, stats.medusa_accepted);
 
             int copy_len = (int) std::min(out.size(), (size_t) (out_cap - 1));
             std::memcpy(out_buf, out.data(), (size_t) copy_len);

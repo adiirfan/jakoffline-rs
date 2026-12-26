@@ -364,7 +364,7 @@ class PackedMLKVBodyChunk(nn.Module):
 
 
 class PrunedLmHeadANE(nn.Module):
-    """16,384-vocab Conv2d lm_head (~8.5 MB in lut4_g16 -> stays hot in ANE SRAM!)."""
+    """8,192-vocab Conv2d lm_head (~4.2 MB in lut4_g16 -> stays hot in ANE SRAM!)."""
 
     def __init__(self, w_pruned: torch.Tensor):
         super().__init__()
@@ -373,9 +373,69 @@ class PrunedLmHeadANE(nn.Module):
         self.conv.weight.data = w_pruned.detach().to(MODEL_DTYPE).unsqueeze(-1).unsqueeze(-1)
 
     def forward(self, hidden_in):
-        x = hidden_in.transpose(1, 2).unsqueeze(2)  # (1, H, 1, 1)
-        logits = self.conv(x)                       # (1, V_small, 1, 1)
-        return torch.argmax(logits, dim=1).to(torch.int32).reshape(1)
+        x = hidden_in.transpose(1, 2).unsqueeze(2)  # (1, H, 1, S)
+        logits = self.conv(x)                       # (1, V_small, 1, S)
+        return torch.argmax(logits, dim=1).to(torch.int32).reshape(-1)
+
+
+class MedusaLmHeadANE(nn.Module):
+    """Fused 4-head Medusa-MTP + shared 8,192-vocab lm_head in ONE ANE SRAM call!
+
+    Input:  hidden_in (1, 1, H) — post-final-RMSNorm hidden state at the last accepted token.
+    Output: medusa_tokens (K+1,) int32 — [t+1 (base), t+2, t+3, t+4, t+5] in parallel (~0.6 ms!).
+    """
+
+    def __init__(self, w_pruned: torch.Tensor, medusa_ckpt: dict):
+        super().__init__()
+        v_small, h = w_pruned.shape
+        self.conv = nn.Conv2d(h, v_small, kernel_size=1, bias=False).to(MODEL_DTYPE)
+        self.conv.weight.data = w_pruned.detach().to(MODEL_DTYPE).unsqueeze(-1).unsqueeze(-1)
+
+        arch = medusa_ckpt["arch"]
+        self.num_heads = int(medusa_ckpt["num_heads"])
+        self.chained = arch.startswith("chained_")
+        self.is_mlp = arch.endswith("_mlp")
+        sd = medusa_ckpt["state_dict"]
+
+        if self.is_mlp:
+            bn = int(medusa_ckpt["bottleneck"])
+            self.w1 = nn.ModuleList()
+            self.b1 = nn.ParameterList()
+            self.w2 = nn.ModuleList()
+            for k in range(self.num_heads):
+                c1 = nn.Conv2d(h, bn, kernel_size=1, bias=False).to(MODEL_DTYPE)
+                c1.weight.data = sd[f"w1.{k}.weight"].detach().to(MODEL_DTYPE).unsqueeze(-1).unsqueeze(-1)
+                b1 = nn.Parameter(sd[f"w1.{k}.bias"].detach().to(MODEL_DTYPE).reshape(1, bn, 1, 1), requires_grad=False)
+                c2 = nn.Conv2d(bn, h, kernel_size=1, bias=False).to(MODEL_DTYPE)
+                c2.weight.data = sd[f"w2.{k}.weight"].detach().to(MODEL_DTYPE).unsqueeze(-1).unsqueeze(-1)
+                self.w1.append(c1)
+                self.b1.append(b1)
+                self.w2.append(c2)
+        else:
+            self.proj = nn.ModuleList()
+            self.pbias = nn.ParameterList()
+            for k in range(self.num_heads):
+                cp = nn.Conv2d(h, h, kernel_size=1, bias=False).to(MODEL_DTYPE)
+                cp.weight.data = sd[f"proj.{k}.weight"].detach().to(MODEL_DTYPE).unsqueeze(-1).unsqueeze(-1)
+                pb = nn.Parameter(sd[f"proj.{k}.bias"].detach().to(MODEL_DTYPE).reshape(1, h, 1, 1), requires_grad=False)
+                self.proj.append(cp)
+                self.pbias.append(pb)
+
+    def forward(self, hidden_in):
+        x0 = hidden_in.transpose(1, 2).unsqueeze(2)  # (1, H, 1, 1)
+        hs = [x0]
+        cur = x0
+        for k in range(self.num_heads):
+            inp = cur if self.chained else x0
+            if self.is_mlp:
+                nxt = inp + self.w2[k](F.silu(self.w1[k](inp) + self.b1[k]))
+            else:
+                nxt = inp + F.silu(self.proj[k](inp) + self.pbias[k])
+            hs.append(nxt)
+            cur = nxt
+        stacked = torch.cat(hs, dim=3)              # (1, H, 1, K+1)
+        logits = self.conv(stacked)                 # (1, V_small, 1, K+1)
+        return torch.argmax(logits, dim=1).to(torch.int32).reshape(-1)
 
 
 def build_pruned_vocab_ids(model_dir: Path, target_size: int = PRUNED_VOCAB_SIZE) -> list[int]:
@@ -608,6 +668,7 @@ def main() -> None:
     ap.add_argument("--quant", choices=["lut4_g16", "fp16"], default="lut4_g16")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--only-head", action="store_true")
+    ap.add_argument("--medusa-pt", type=Path, default=None, help="Optional trained Medusa-MTP checkpoint (.pt) to fuse into lm_head.mlpackage")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -625,7 +686,13 @@ def main() -> None:
     )
 
     # 1. Build pruned vocab map + export embed_weight.q8 + export SRAM lm_head
-    vocab_ids = build_pruned_vocab_ids(args.model_dir, args.pruned_vocab)
+    med_ckpt = None
+    if args.medusa_pt is not None and args.medusa_pt.is_file():
+        med_ckpt = torch.load(str(args.medusa_pt), map_location="cpu", weights_only=False)
+        vocab_ids = [int(x) for x in med_ckpt["vocab_ids"]]
+        print(f"  using Medusa checkpoint pruned vocab: {len(vocab_ids)} tokens")
+    else:
+        vocab_ids = build_pruned_vocab_ids(args.model_dir, args.pruned_vocab)
     vocab_map_path = args.out_dir / "vocab_map.bin"
     with vocab_map_path.open("wb") as f:
         f.write(struct.pack("<I", len(vocab_ids)))
@@ -656,12 +723,69 @@ def main() -> None:
     )
     if args.quant == "lut4_g16":
         m_h = palettize_lut4(m_h, group_size=16)
+
     head_out = args.out_dir / "lm_head.mlpackage"
     if head_out.exists():
         shutil.rmtree(head_out)
-    m_h.save(str(head_out))
-    print(f"  saved lm_head.mlpackage ({dir_size_mb(head_out):.1f} MB) in {time.time() - t0:.1f}s")
+
+    medusa_heads_n = 0
+    if med_ckpt is not None:
+        medusa_heads_n = int(med_ckpt["num_heads"])
+        med_mod = MedusaLmHeadANE(pruned_w, med_ckpt).eval().to(MODEL_DTYPE)
+        tr_m = torch.jit.trace(med_mod, (torch.zeros(1, 1, cfg.hidden_size, dtype=MODEL_DTYPE),), strict=False)
+        m_med = ct.convert(
+            tr_m,
+            convert_to="mlprogram",
+            inputs=[ct.TensorType(name="hidden_in", shape=(1, 1, cfg.hidden_size), dtype=np.float16)],
+            outputs=[ct.TensorType(name="next_token", dtype=np.int32)],
+            compute_precision=ct.precision.FLOAT16,
+            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            minimum_deployment_target=ct.target.iOS18,
+        )
+        if args.quant == "lut4_g16":
+            m_med = palettize_lut4(m_med, group_size=16)
+
+        # Also export verify_s5 (batch=K+1 parallel argmax on shared lm_head -> 1 ANE call instead of 5!)
+        S_ver = medusa_heads_n + 1
+        tr_v = torch.jit.trace(head_mod, (torch.zeros(1, S_ver, cfg.hidden_size, dtype=MODEL_DTYPE),), strict=False)
+        m_ver = ct.convert(
+            tr_v,
+            convert_to="mlprogram",
+            inputs=[ct.TensorType(name="hidden_in", shape=(1, S_ver, cfg.hidden_size), dtype=np.float16)],
+            outputs=[ct.TensorType(name="next_token", dtype=np.int32)],
+            compute_precision=ct.precision.FLOAT16,
+            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            minimum_deployment_target=ct.target.iOS18,
+        )
+        if args.quant == "lut4_g16":
+            m_ver = palettize_lut4(m_ver, group_size=16)
+
+        p_s1 = tmp_dir / "head_s1.mlpackage"
+        p_med = tmp_dir / "head_medusa.mlpackage"
+        p_ver = tmp_dir / f"head_ver{S_ver}.mlpackage"
+        m_h.save(str(p_s1))
+        m_med.save(str(p_med))
+        m_ver.save(str(p_ver))
+
+        desc_h = MultiFunctionDescriptor()
+        desc_h.add_function(str(p_s1), src_function_name="main", target_function_name="single")
+        desc_h.add_function(str(p_med), src_function_name="main", target_function_name=f"medusa{medusa_heads_n}")
+        desc_h.add_function(str(p_ver), src_function_name="main", target_function_name=f"verify_s{S_ver}")
+        desc_h.default_function_name = "single"
+        save_multifunction(desc_h, str(head_out))
+        print(
+            f"  saved multifunction lm_head.mlpackage with single + medusa{medusa_heads_n} + verify_s{S_ver} "
+            f"({dir_size_mb(head_out):.1f} MB) in {time.time() - t0:.1f}s"
+        )
+    else:
+        m_h.save(str(head_out))
+        print(f"  saved lm_head.mlpackage ({dir_size_mb(head_out):.1f} MB) in {time.time() - t0:.1f}s")
     if args.only_head:
+        meta_path = args.out_dir / "meta.json"
+        if meta_path.is_file() and medusa_heads_n > 0:
+            meta_cur = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_cur["medusa_heads"] = medusa_heads_n
+            meta_path.write_text(json.dumps(meta_cur, indent=2), encoding="utf-8")
         shutil.rmtree(tmp_dir, ignore_errors=True)
         print("DONE (--only-head)!")
         return
@@ -720,6 +844,7 @@ def main() -> None:
         "compact_protocol": bool(args.compact),
         "multifunction_sizes": args.sizes,
         "pruned_lm_head_vocab": len(vocab_ids),
+        "medusa_heads": medusa_heads_n,
         "model": "jakoffline-qwen3.5-0.8b-v4-compact" if args.compact else "jakoffline-qwen3.5-0.8b-v3",
         "quant": args.quant,
         "max_seq": args.max_seq,
