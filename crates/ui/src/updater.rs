@@ -209,7 +209,10 @@ fn run_update(
         .get(manifest_url)
         .header("User-Agent", "JakOffline/1.0")
         .call()
-        .map_err(|_| "Offline — using local DB".to_string())?;
+        .map_err(|e| {
+            eprintln!("[jak-db] manifest fetch error: {e}");
+            "Offline — using local DB".to_string()
+        })?;
 
     let body = resp
         .body_mut()
