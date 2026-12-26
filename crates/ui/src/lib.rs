@@ -32,7 +32,7 @@ use jak_map::{
     lat_to_world_y, lon_to_world_x, nav_project_point, parse_hex_color, rasterize_route_overlay,
     MapEngine, MapTheme, NavFrameParams, PlaceLabel, RasterTile, TileKey,
 };
-use jak_router::{RouteOption, RouteResponse, TransitRouter};
+use jak_router::{AccessProfile, RouteOption, RouteResponse, TransitRouter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -45,7 +45,7 @@ const MIN_ZOOM: f64 = 9.4;
 const MAX_ZOOM: f64 = 20.2;
 
 fn tile_px_for_zoom(z: u8) -> u32 {
-    if z >= 14 { 768 } else if z == 13 { 512 } else { 384 }
+    if z >= 19 { 640 } else { 512 }
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +69,7 @@ pub enum Action {
     ToggleBusOnly,
     ToggleSeatFirst,
     ToggleReverse,
+    SetAccessProfile(AccessProfile),
     ClearChat,
     SelectOption(usize),
     FocusInput,
@@ -390,8 +391,9 @@ impl JakApp {
         llama_url: Option<String>,
         theme: MapTheme,
     ) -> Result<Self, String> {
-        let router = TransitRouter::open(&db_path)?;
         let map_engine = Arc::new(MapEngine::open(&pmtiles_path)?);
+        let street_router = map_engine.street_router();
+        let router = TransitRouter::open(&db_path)?.with_street_router(street_router.clone());
 
         // 1. Spawn 2 background PMTiles tile worker threads (zero UI stalls!)
         let tile_queue = Arc::new((
@@ -509,12 +511,14 @@ impl JakApp {
             let db_for_ai = db_path.clone();
             let model_for_ai = model_path.clone();
             let url_for_ai = llama_url.clone();
+            let street_for_ai = street_router.clone();
             let _ = std::thread::Builder::new()
                 .name("jak-ai-worker".to_string())
                 .spawn(move || {
                     let Ok(mut ai_router) = TransitRouter::open(&db_for_ai) else {
                         return;
                     };
+                    ai_router.set_street_router(Some(street_for_ai.clone()));
                     let mut assistant = LocalAssistant::with_model(model_for_ai, url_for_ai);
                     assistant.ensure_loaded();
                     let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
@@ -522,7 +526,8 @@ impl JakApp {
                     while let Ok(req) = ai_req_rx.recv() {
                         match req {
                             AiReq::ReloadDb(new_db) => {
-                                if let Ok(r) = TransitRouter::open(&new_db) {
+                                if let Ok(mut r) = TransitRouter::open(&new_db) {
+                                    r.set_street_router(Some(street_for_ai.clone()));
                                     ai_router = r;
                                 }
                             }
@@ -785,7 +790,7 @@ impl JakApp {
             }
         }
 
-        for _ in 0..3 {
+        for _ in 0..8 {
             let Ok((key, rt)) = self.tile_rx.try_recv() else {
                 break;
             };
@@ -1010,7 +1015,8 @@ impl JakApp {
                     db_sha256,
                 } => {
                     self.db_checking = false;
-                    if let Ok(new_router) = TransitRouter::open(&db_path) {
+                    if let Ok(mut new_router) = TransitRouter::open(&db_path) {
+                        new_router.set_street_router(Some(self.map_engine.street_router()));
                         self.router = new_router;
                         self.db_path = db_path.clone();
                         let _ = self.ai_tx.send(AiReq::ReloadDb(db_path));
@@ -1097,6 +1103,22 @@ impl JakApp {
         let mut max_lon = res.origin_coord[0].max(res.destination_coord[0]);
         let mut min_lat = res.origin_coord[1].min(res.destination_coord[1]);
         let mut max_lat = res.origin_coord[1].max(res.destination_coord[1]);
+        if let Some(ws) = &opt.walk_start {
+            for pt in &ws.polyline {
+                min_lon = min_lon.min(pt[0]);
+                max_lon = max_lon.max(pt[0]);
+                min_lat = min_lat.min(pt[1]);
+                max_lat = max_lat.max(pt[1]);
+            }
+        }
+        if let Some(we) = &opt.walk_end {
+            for pt in &we.polyline {
+                min_lon = min_lon.min(pt[0]);
+                max_lon = max_lon.max(pt[0]);
+                min_lat = min_lat.min(pt[1]);
+                max_lat = max_lat.max(pt[1]);
+            }
+        }
         for leg in &opt.legs {
             for pt in &leg.coords {
                 min_lon = min_lon.min(pt[0]);
@@ -1212,7 +1234,8 @@ impl JakApp {
         self.db_prefs = load_prefs(&dir);
         let ota_db = dir.join("tj_offline.db");
         if ota_db != self.db_path && ota_db.is_file() {
-            if let Ok(r) = TransitRouter::open(&ota_db) {
+            if let Ok(mut r) = TransitRouter::open(&ota_db) {
+                r.set_street_router(Some(self.map_engine.street_router()));
                 self.router = r;
                 self.db_path = ota_db.clone();
                 let _ = self.ai_tx.send(AiReq::ReloadDb(ota_db));
@@ -1871,6 +1894,26 @@ impl JakApp {
                 f.alt_step = 0;
                 let lbl = if f.reversed { "Going back (reversed)" } else { "Original direction" };
                 self.dispatch_filter_toggle(f, lbl);
+            }
+            Action::SetAccessProfile(profile) => {
+                let mut f = self.filters.clone();
+                if f.access_profile == profile {
+                    return;
+                }
+                f.access_profile = profile;
+                f.alt_step = 0;
+                let lbl = match profile {
+                    AccessProfile::Walk => "Access: Walking streets",
+                    AccessProfile::RideNoToll => "Access: Riding (avoid tolls)",
+                    AccessProfile::DriveToll => "Access: Driving (allow tolls)",
+                    AccessProfile::Auto => "Access: Auto",
+                };
+                if self.has_active_route() {
+                    self.dispatch_filter_toggle(f, lbl);
+                } else {
+                    self.filters = f.clone();
+                    let _ = self.ai_tx.send(AiReq::SyncFilters(f));
+                }
             }
             Action::ClearChat => {
                 self.clear_chat();
@@ -2767,8 +2810,8 @@ impl JakApp {
         // 1. Clear GPU framebuffer
         gpu::clear(gl, (screen.0 as i32, screen.1 as i32));
 
-        // 2. Draw visible offline PMTiles basemap tiles (async workers + parent fallback + crisp z14 overzoom up to z18.5!)
-        let z_int = (self.zoom.floor() as i32).clamp(9, 14) as u8;
+        // 2. Draw visible offline PMTiles basemap tiles (async workers + parent fallback + razor-sharp vector overzoom up to z=19!)
+        let z_int = (self.zoom.floor() as i32).clamp(9, 19) as u8;
         let tile_scale = 2.0_f64.powf(self.zoom - z_int as f64);
         let tile_screen_px = 256.0 * tile_scale;
         let world_cx = lon_to_world_x(self.center_lon, self.zoom);
@@ -2806,7 +2849,7 @@ impl JakApp {
                             break;
                         }
                     }
-                    if !found_parent && z_int < 14 {
+                    if !found_parent && z_int < 19 {
                         let cz = z_int + 1;
                         for dy in 0..2u32 {
                             for dx in 0..2u32 {
@@ -3249,6 +3292,9 @@ impl JakApp {
                         opt_card_h = 46.0 * dp;
                         bh += opt_card_h + 10.0 * dp;
                         if let Some(opt) = res.options.get(self.selected_opt) {
+                            if opt.walk_start.is_some() || opt.walk_end.is_some() {
+                                timeline_h += 29.0 * dp; // 3-mode street access selector (Walk | Ride No Toll | Drive Toll)
+                            }
                             if opt.walk_start.is_some() { timeline_h += 21.0 * dp; }
                             for (li, _) in opt.legs.iter().enumerate() {
                                 timeline_h += 37.0 * dp;
@@ -3312,19 +3358,71 @@ impl JakApp {
 
                             if let Some(opt) = res.options.get(self.selected_opt) {
                                 let tx0 = card_r.x + 11.0 * dp;
+                                if opt.walk_start.is_some() || opt.walk_end.is_some() {
+                                    // Determine which street access profile is currently active for this route
+                                    let active_p = if self.filters.access_profile != AccessProfile::Auto {
+                                        self.filters.access_profile
+                                    } else {
+                                        let m_str = opt
+                                            .walk_start
+                                            .as_ref()
+                                            .map(|w| w.access_mode.as_str())
+                                            .or_else(|| opt.walk_end.as_ref().map(|w| w.access_mode.as_str()))
+                                            .unwrap_or("walk");
+                                        match AccessProfile::from_str_lossy(m_str) {
+                                            AccessProfile::Auto => AccessProfile::Walk,
+                                            other => other,
+                                        }
+                                    };
+                                    let mode_pills: [(&str, AccessProfile, Rgba); 3] = [
+                                        ("Walk", AccessProfile::Walk, Rgba::hex(0x059669)),
+                                        ("Ride · No Toll", AccessProfile::RideNoToll, Rgba::hex(0xD97706)),
+                                        ("Drive · Toll", AccessProfile::DriveToll, Rgba::hex(0x0284C7)),
+                                    ];
+                                    let mgap = 5.0 * dp;
+                                    let mw = (text_w - mgap * 2.0) / 3.0;
+                                    let mh = 22.0 * dp;
+                                    for (mi, (mlbl, mp, accent)) in mode_pills.into_iter().enumerate() {
+                                        let mr = Rect::new(tx0 + mi as f32 * (mw + mgap), iy - 2.0 * dp, mw, mh);
+                                        let is_sel = active_p == mp;
+                                        let (mbg, mfg, mbd) = if is_sel {
+                                            (accent, Rgba::hex(0xFFFFFF), accent)
+                                        } else {
+                                            (pal.surface_2, pal.muted, pal.border)
+                                        };
+                                        draw_clipped_card(&mut ui_batch, mr, 7.0 * dp, mbg, Some(mbd), 1.0 * dp);
+                                        let disp = if is_sel { format!("✓ {mlbl}") } else { mlbl.to_string() };
+                                        let tw = renderer.measure(&disp, 9.0 * dp, mw - 6.0 * dp, Weight::Bold);
+                                        renderer.text(gl, &mut ui_batch, &disp, mr.x + (mw - tw) * 0.5, mr.y + 14.5 * dp, 9.0 * dp, mw - 6.0 * dp, mfg, Weight::Bold);
+                                        if !is_sel && mr.y + mr.h > chat_top && mr.y < chat_bottom {
+                                            self.hits.push(HitBox { rect: mr, action: Action::SetAccessProfile(mp) });
+                                        }
+                                    }
+                                    iy += 29.0 * dp;
+                                }
                                 if let Some(ws) = &opt.walk_start {
                                     let is_amari = ws.label.contains("AMARI");
-                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0x10B981) });
-                                    let txt = if is_amari {
-                                        if ws.walk_m > 1200 {
-                                            format!("Nearest AMARI stop: {} ({:.1} km — ojek/walk)", ws.stop_name, ws.walk_m as f64 / 1000.0)
-                                        } else {
-                                            format!("Nearest AMARI stop: {} ({} m)", ws.stop_name, ws.walk_m)
-                                        }
-                                    } else if ws.walk_m > 1200 {
-                                        format!("Last-mile {:.1} km (ojek/angkot) to {} [{}]", ws.walk_m as f64 / 1000.0, ws.stop_name, ws.stop_type)
+                                    let mode_p = AccessProfile::from_str_lossy(&ws.access_mode);
+                                    let dot_c = match mode_p {
+                                        AccessProfile::RideNoToll => Rgba::hex(0xF59E0B),
+                                        AccessProfile::DriveToll => Rgba::hex(0x38BDF8),
+                                        _ => if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0x10B981) },
+                                    };
+                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, dot_c);
+                                    let dist_s = if ws.walk_m >= 1000 {
+                                        format!("{:.1} km", ws.walk_m as f64 / 1000.0)
                                     } else {
-                                        format!("Walk {} m ({} min) to {} [{}]", ws.walk_m, ws.walk_min, ws.stop_name, ws.stop_type)
+                                        format!("{} m", ws.walk_m)
+                                    };
+                                    let verb = match mode_p {
+                                        AccessProfile::RideNoToll => "Ride (no toll)",
+                                        AccessProfile::DriveToll => "Drive (toll)",
+                                        _ => "Walk",
+                                    };
+                                    let txt = if is_amari {
+                                        format!("{verb} {dist_s} (~{} min) → AMARI: {}", ws.walk_min, ws.stop_name)
+                                    } else {
+                                        format!("{verb} {dist_s} ({} min) → {} [{}]", ws.walk_min, ws.stop_name, ws.stop_type)
                                     };
                                     renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, if is_amari { pal.amber_text } else { pal.muted }, if is_amari { Weight::Bold } else { Weight::Regular });
                                     iy += 21.0 * dp;
@@ -3380,17 +3478,27 @@ impl JakApp {
                                 }
                                 if let Some(we) = &opt.walk_end {
                                     let is_amari = we.label.contains("AMARI");
-                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0xEF4444) });
-                                    let txt = if is_amari {
-                                        if we.walk_m > 1200 {
-                                            format!("Nearest AMARI stop: {} ({:.1} km to {})", we.stop_name, we.walk_m as f64 / 1000.0, res.destination)
-                                        } else {
-                                            format!("Nearest AMARI stop: {} ({} m to {})", we.stop_name, we.walk_m, res.destination)
-                                        }
-                                    } else if we.walk_m > 1200 {
-                                        format!("Last-mile {:.1} km (ojek/angkot) to {}", we.walk_m as f64 / 1000.0, res.destination)
+                                    let mode_p = AccessProfile::from_str_lossy(&we.access_mode);
+                                    let dot_c = match mode_p {
+                                        AccessProfile::RideNoToll => Rgba::hex(0xF59E0B),
+                                        AccessProfile::DriveToll => Rgba::hex(0x38BDF8),
+                                        _ => if is_amari { Rgba::hex(0xF59E0B) } else { Rgba::hex(0xEF4444) },
+                                    };
+                                    ui_batch.circle(tx0 + 5.0 * dp, iy + 7.0 * dp, 3.8 * dp, dot_c);
+                                    let dist_s = if we.walk_m >= 1000 {
+                                        format!("{:.1} km", we.walk_m as f64 / 1000.0)
                                     } else {
-                                        format!("Walk {} m ({} min) to {}", we.walk_m, we.walk_min, res.destination)
+                                        format!("{} m", we.walk_m)
+                                    };
+                                    let verb = match mode_p {
+                                        AccessProfile::RideNoToll => "Ride (no toll)",
+                                        AccessProfile::DriveToll => "Drive (toll)",
+                                        _ => "Walk",
+                                    };
+                                    let txt = if is_amari {
+                                        format!("{verb} {dist_s} (~{} min) from AMARI {} → {}", we.walk_min, we.stop_name, res.destination)
+                                    } else {
+                                        format!("{verb} {dist_s} ({} min) → {}", we.walk_min, res.destination)
                                     };
                                     renderer.text(gl, &mut ui_batch, &txt, tx0 + 16.0 * dp, iy + 11.0 * dp, 10.4 * dp, text_w - 18.0 * dp, if is_amari { pal.amber_text } else { pal.text }, if is_amari { Weight::Bold } else { Weight::Regular });
                                     iy += 21.0 * dp;

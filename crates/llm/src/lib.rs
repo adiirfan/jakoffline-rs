@@ -44,6 +44,7 @@ pub struct RouteFilters {
     pub prefer_seat: bool,
     pub reversed: bool,
     pub alt_step: usize,
+    pub access_profile: jak_router::AccessProfile,
 }
 
 #[derive(Clone, Debug)]
@@ -241,7 +242,8 @@ impl LocalAssistant {
             || new_filters.cheaper != self.filters.cheaper
             || new_filters.bus_only != self.filters.bus_only
             || new_filters.prefer_seat != self.filters.prefer_seat
-            || new_filters.reversed != self.filters.reversed;
+            || new_filters.reversed != self.filters.reversed
+            || new_filters.access_profile != self.filters.access_profile;
         if reset_alts {
             self.shown_combos.clear();
         }
@@ -281,6 +283,7 @@ impl LocalAssistant {
         let mut opts = RouteQueryOptions {
             time_str: time_str.map(|s| s.to_string()),
             prefer_seat: self.filters.prefer_seat,
+            access_profile: self.filters.access_profile,
             ..Default::default()
         };
         if self.filters.cheaper {

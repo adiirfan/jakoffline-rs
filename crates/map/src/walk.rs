@@ -1,12 +1,15 @@
-//! 100% offline street-level A* pedestrian router & live turn-by-turn voice navigator
-//! built directly on top of the bundled `jakarta.pmtiles` z=14 vector roads layer (0 MB extra data!).
+//! 100% offline street-level router & live turn-by-turn voice navigator
+//! built directly on top of the bundled `jakarta.pmtiles` vector roads layer (0 MB extra data!).
+//! Supports 3 real street profiles: Walk, Ride (Avoid Tolls), and Drive (Allow Tolls).
 
-use crate::mvt::decode_mvt;
+use crate::mvt::decode_mvt_roads_only;
 use crate::pmtiles::PmTilesArchive;
 use crate::tile_xy_to_lonlat;
+use jak_router::{AccessProfile, StreetAccessRouter, StreetRouteResult};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkManeuver {
@@ -159,6 +162,7 @@ fn lonlat_to_tile_u32(z: u8, lon: f64, lat: f64) -> (u32, u32) {
 struct Edge {
     to: usize,
     dist_m: f32,
+    time_sec: f32,
     cost: f32,
     street: String,
 }
@@ -182,103 +186,237 @@ impl PartialOrd for State {
     }
 }
 
-fn road_walk_weight(kind: &str) -> Option<f32> {
-    match kind {
-        "path" | "footway" | "pedestrian" | "steps" | "living_street" => Some(1.00),
-        "minor_road" | "residential" | "service" | "other" | "unclassified" => Some(1.04),
-        "medium_road" | "tertiary" | "secondary" => Some(1.10),
-        "major_road" | "primary" => Some(1.16),
-        // Never walk the user onto expressways, toll highways, rails, or ferries!
-        "highway" | "motorway" | "trunk" | "rail" | "ferry" | "aeroway" => None,
-        _ => Some(1.12),
+fn is_toll_road_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
     }
+    let lo = name.to_ascii_lowercase();
+    lo.contains("jalan tol")
+        || lo.starts_with("tol ")
+        || lo.contains(" tol ")
+        || lo.contains("toll")
+        || lo.contains("outer ring road")
+        || lo.contains("inner ring road")
+        || lo.contains("jorr")
 }
 
-fn quant_key(lon: f64, lat: f64) -> (i64, i64) {
-    // ~2.2 m grid fuses intersections and tile borders cleanly at Jakarta latitude (-6.2°)
-    ((lon * 50_000.0).round() as i64, (lat * 50_000.0).round() as i64)
-}
-
-fn cell_key(lon: f64, lat: f64) -> (i64, i64) {
-    // ~22 m spatial hash bucket for fast nearby intersection stitching
-    ((lon * 5_000.0).floor() as i64, (lat * 5_000.0).floor() as i64)
-}
-
-/// Compute a real street-level walking route directly from `jakarta.pmtiles` z=14 roads.
-pub fn compute_walk_route(
-    archive: &PmTilesArchive,
-    from_lon: f64,
-    from_lat: f64,
-    to_lon: f64,
-    to_lat: f64,
-    target_name: &str,
-) -> WalkRoute {
-    let direct_m = haversine_m(from_lon, from_lat, to_lon, to_lat);
-    if direct_m < 18.0 {
-        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
+/// Classify a road feature under an `AccessProfile`.
+/// Returns `Some((speed_mps, cost_mult, layer))` where:
+/// - `layer = 0`: surface road
+/// - `layer = 1`: motorway_link ramp (bridges surface <-> motorway)
+/// - `layer = 2`: motorway / toll expressway (never directly welds to surface roads!)
+fn classify_road(kind: &str, kind_detail: &str, name: &str, profile: AccessProfile) -> Option<(f32, f32, u8)> {
+    // Never route on rail, ferry, airport runways/taxiways, or raceways
+    if matches!(kind, "rail" | "ferry" | "aeroway") || kind_detail == "raceway" {
+        return None;
     }
 
-    // Use z=14 (highest detail: all footways, minor roads, residential streets & names)
-    let z: u8 = 14;
-    let (tx1, ty1) = lonlat_to_tile_u32(z, from_lon, from_lat);
-    let (tx2, ty2) = lonlat_to_tile_u32(z, to_lon, to_lat);
-    let span_x = tx1.abs_diff(tx2);
-    let span_y = ty1.abs_diff(ty2);
+    let is_ramp = kind_detail == "motorway_link";
+    let is_motorway = kind == "highway" || kind_detail == "motorway" || is_ramp || is_toll_road_name(name);
+    let is_ped_only = kind == "path"
+        || matches!(
+            kind_detail,
+            "footway" | "pedestrian" | "steps" | "path" | "corridor" | "crossing" | "pier" | "cycleway" | "track" | "alley" | "parking_aisle"
+        );
 
-    // If > ~10 km straight line, fallback cleanly rather than decoding huge tile grids
-    if direct_m > 10_000.0 || span_x > 5 || span_y > 5 {
-        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
-    }
-
-    // Only expand to neighboring z=14 tiles when near a tile edge (~350 m margin),
-    // avoiding decoding 9 full tiles when a 400 m walk lives inside 1-2 tiles!
-    let margin_deg = 0.0035;
-    let (min_tx, min_ty) = lonlat_to_tile_u32(z, from_lon.min(to_lon) - margin_deg, from_lat.max(to_lat) + margin_deg);
-    let (max_tx, max_ty) = lonlat_to_tile_u32(z, from_lon.max(to_lon) + margin_deg, from_lat.min(to_lat) - margin_deg);
-
-    let mut nodes: Vec<[f64; 2]> = Vec::with_capacity(4096);
-    let mut node_road_id: Vec<u32> = Vec::with_capacity(4096);
-    let mut key_to_node: HashMap<(i64, i64), usize> = HashMap::with_capacity(4096);
-    let mut adj: Vec<Vec<Edge>> = Vec::with_capacity(4096);
-    let mut next_road_id = 1u32;
-
-    let get_or_add = |lon: f64,
-                      lat: f64,
-                      rid: u32,
-                      nodes: &mut Vec<[f64; 2]>,
-                      node_road_id: &mut Vec<u32>,
-                      adj: &mut Vec<Vec<Edge>>,
-                      map: &mut HashMap<(i64, i64), usize>|
-     -> usize {
-        let k = quant_key(lon, lat);
-        if let Some(&id) = map.get(&k) {
-            id
-        } else {
-            let id = nodes.len();
-            nodes.push([lon, lat]);
-            node_road_id.push(rid);
-            adj.push(Vec::new());
-            map.insert(k, id);
-            id
-        }
-    };
-
-    for ty in min_ty..=max_ty {
-        for tx in min_tx..=max_tx {
-            let Ok(Some(bytes)) = archive.get_tile(z, tx, ty) else {
-                continue;
+    match profile {
+        AccessProfile::Walk | AccessProfile::Auto => {
+            if is_motorway {
+                return None;
+            }
+            let mult = match (kind, kind_detail) {
+                ("path", _) | (_, "living_street") => 1.00,
+                ("minor_road", _) | ("other", _) => 1.04,
+                (_, "secondary" | "secondary_link" | "tertiary" | "tertiary_link") => 1.10,
+                (_, "primary" | "primary_link") => 1.16,
+                (_, "trunk" | "trunk_link") => 1.28,
+                ("major_road", _) => 1.14,
+                _ => 1.12,
             };
-            let layers = decode_mvt(&bytes);
-            let Some(roads) = layers.get("roads") else {
-                continue;
+            Some((1.25, mult, 0))
+        }
+        AccessProfile::RideNoToll => {
+            // Strictly exclude ALL toll roads / motorways AND pedestrian-only paths!
+            if is_motorway || is_ped_only {
+                return None;
+            }
+            let (spd, mult) = match (kind, kind_detail) {
+                (_, "trunk" | "trunk_link" | "primary" | "primary_link") => (9.2, 1.00),
+                (_, "secondary" | "secondary_link") => (8.0, 1.03),
+                (_, "tertiary" | "tertiary_link") => (6.8, 1.08),
+                ("major_road", _) => (7.5, 1.05),
+                ("minor_road", "unclassified") => (5.6, 1.14),
+                ("minor_road", _) | ("other", _) => (4.8, 1.20),
+                _ => (5.5, 1.15),
+            };
+            Some((spd, mult, 0))
+        }
+        AccessProfile::DriveToll => {
+            if is_ped_only {
+                return None;
+            }
+            if is_ramp {
+                return Some((10.5, 1.02, 1));
+            }
+            if is_motorway {
+                return Some((17.5, 0.95, 2));
+            }
+            let (spd, mult) = match (kind, kind_detail) {
+                (_, "trunk" | "trunk_link" | "primary" | "primary_link") => (8.5, 1.04),
+                (_, "secondary" | "secondary_link") => (7.5, 1.08),
+                (_, "tertiary" | "tertiary_link") => (6.2, 1.14),
+                ("major_road", _) => (7.0, 1.10),
+                ("minor_road", "unclassified") => (5.2, 1.20),
+                ("minor_road", _) | ("other", _) => (4.4, 1.26),
+                _ => (5.2, 1.20),
+            };
+            Some((spd, mult, 0))
+        }
+    }
+}
+
+fn max_profile_speed_mps(profile: AccessProfile) -> f32 {
+    match profile {
+        AccessProfile::Walk | AccessProfile::Auto => 1.25,
+        AccessProfile::RideNoToll => 9.5,
+        AccessProfile::DriveToll => 18.5,
+    }
+}
+
+fn layers_can_weld(a: u8, b: u8) -> bool {
+    // Never weld surface roads (0) directly to elevated/controlled motorways (2);
+    // only motorway_link ramps (1) connect surface roads to motorways.
+    (a == 0 && b == 0) || a == 1 || b == 1 || (a == 2 && b == 2)
+}
+
+/// Thin Douglas-Peucker polyline simplifier (epsilon in meters) so long 15 km routes
+/// stay smooth on the map without carrying 1,500 redundant collinear points.
+fn simplify_polyline(pts: &[[f64; 2]], eps_m: f64) -> Vec<[f64; 2]> {
+    if pts.len() <= 3 || eps_m <= 0.0 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut stack = vec![(0usize, pts.len() - 1)];
+    let cos_lat = pts[0][1].to_radians().cos().max(0.1);
+    let m_per_deg_lat = 111_132.0;
+    let m_per_deg_lon = 111_320.0 * cos_lat;
+
+    while let Some((s, e)) = stack.pop() {
+        if e <= s + 1 {
+            continue;
+        }
+        let ax = pts[s][0] * m_per_deg_lon;
+        let ay = pts[s][1] * m_per_deg_lat;
+        let bx = pts[e][0] * m_per_deg_lon;
+        let by = pts[e][1] * m_per_deg_lat;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+
+        let mut max_d = -1.0f64;
+        let mut max_i = s;
+        for i in (s + 1)..e {
+            let px = pts[i][0] * m_per_deg_lon;
+            let py = pts[i][1] * m_per_deg_lat;
+            let d = if len_sq < 1e-6 {
+                ((px - ax).powi(2) + (py - ay).powi(2)).sqrt()
+            } else {
+                let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
+                let cx = ax + t * dx;
+                let cy = ay + t * dy;
+                ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+            };
+            if d > max_d {
+                max_d = d;
+                max_i = i;
+            }
+        }
+        if max_d > eps_m {
+            keep[max_i] = true;
+            stack.push((s, max_i));
+            stack.push((max_i, e));
+        }
+    }
+
+    pts.iter()
+        .enumerate()
+        .filter_map(|(i, p)| if keep[i] { Some(*p) } else { None })
+        .collect()
+}
+
+struct RoadGraph {
+    nodes: Vec<[f64; 2]>,
+    node_layer: Vec<u8>,
+    adj: Vec<Vec<Edge>>,
+    n_orig: usize,
+}
+
+impl RoadGraph {
+    fn build(
+        archive: &PmTilesArchive,
+        min_lon: f64,
+        min_lat: f64,
+        max_lon: f64,
+        max_lat: f64,
+        local_z14_anchors: &[[f64; 2]],
+        profile: AccessProfile,
+        keep_street_names: bool,
+    ) -> Option<Self> {
+        let diag_m = haversine_m(min_lon, min_lat, max_lon, max_lat);
+        let use_z14 = diag_m <= 4200.0;
+        let base_z: u8 = if use_z14 { 14 } else { 13 };
+        let margin_deg = if use_z14 { 0.0038 } else { 0.025 };
+        let subdiv_m = if use_z14 { 20.0 } else { 48.0 };
+        let quant_scale = if use_z14 { 50_000.0 } else { 20_000.0 };
+        let cell_scale = if use_z14 { 5_000.0 } else { 2_500.0 };
+        let weld_m: f32 = if use_z14 { 16.0 } else { 26.0 };
+
+        let (min_tx, min_ty) = lonlat_to_tile_u32(base_z, min_lon - margin_deg, max_lat + margin_deg);
+        let (max_tx, max_ty) = lonlat_to_tile_u32(base_z, max_lon + margin_deg, min_lat - margin_deg);
+
+        // Guard against huge boxes (e.g. > 64 z=13 tiles = > 40x40 km)
+        let n_tiles = (max_tx.saturating_sub(min_tx) + 1) as usize * (max_ty.saturating_sub(min_ty) + 1) as usize;
+        if n_tiles > 64 {
+            return None;
+        }
+
+        let mut nodes: Vec<[f64; 2]> = Vec::with_capacity(if use_z14 { 4096 } else { 12000 });
+        let mut node_road_id: Vec<u32> = Vec::with_capacity(nodes.capacity());
+        let mut node_layer: Vec<u8> = Vec::with_capacity(nodes.capacity());
+        let mut key_to_node: HashMap<(i64, i64, u8), usize> = HashMap::with_capacity(nodes.capacity());
+        let mut adj: Vec<Vec<Edge>> = Vec::with_capacity(nodes.capacity());
+        let mut next_road_id = 1u32;
+
+        let quant_k = |lon: f64, lat: f64, layer: u8| -> (i64, i64, u8) {
+            ((lon * quant_scale).round() as i64, (lat * quant_scale).round() as i64, layer)
+        };
+        let cell_k = |lon: f64, lat: f64| -> (i64, i64) {
+            ((lon * cell_scale).floor() as i64, (lat * cell_scale).floor() as i64)
+        };
+
+        let mut ingest_tile = |z: u8, tx: u32, ty: u32, seg_subdiv: f64| {
+            let Ok(Some(bytes)) = archive.get_tile(z, tx, ty) else {
+                return;
+            };
+            let Some(roads) = decode_mvt_roads_only(&bytes) else {
+                return;
             };
             let ext = roads.extent as f64;
             for feat in &roads.features {
                 if feat.geom_type != 2 {
                     continue;
                 }
-                let Some(weight) = road_walk_weight(&feat.kind) else {
+                let Some((speed_mps, mult, layer)) =
+                    classify_road(&feat.kind, &feat.kind_detail, &feat.name, profile)
+                else {
                     continue;
+                };
+                let street_name = if keep_street_names {
+                    feat.name.clone()
+                } else {
+                    String::new()
                 };
                 for ring in &feat.rings {
                     if ring.len() < 2 {
@@ -295,125 +433,236 @@ pub fn compute_walk_route(
                         );
                         if let Some((plon, plat, mut pid)) = prev_pt {
                             let seg_d = haversine_m(plon, plat, lon, lat);
-                            if seg_d < 0.2 || seg_d > 1500.0 {
+                            if seg_d < 0.2 || seg_d > 3000.0 {
                                 continue;
                             }
-                            // Subdivide segments > 22 m so T-junctions & cross-streets connect cleanly!
-                            let sub = ((seg_d / 20.0).ceil() as usize).clamp(1, 32);
+                            let sub = ((seg_d / seg_subdiv).ceil() as usize).clamp(1, 32);
                             for s in 1..=sub {
                                 let t = s as f64 / sub as f64;
                                 let slon = plon + (lon - plon) * t;
                                 let slat = plat + (lat - plat) * t;
-                                let id = get_or_add(slon, slat, rid, &mut nodes, &mut node_road_id, &mut adj, &mut key_to_node);
+                                let k = quant_k(slon, slat, layer);
+                                let id = if let Some(&existing) = key_to_node.get(&k) {
+                                    existing
+                                } else {
+                                    let nid = nodes.len();
+                                    nodes.push([slon, slat]);
+                                    node_road_id.push(rid);
+                                    node_layer.push(layer);
+                                    adj.push(Vec::new());
+                                    key_to_node.insert(k, nid);
+                                    nid
+                                };
                                 if pid != id {
                                     let d = haversine_m(nodes[pid][0], nodes[pid][1], nodes[id][0], nodes[id][1]) as f32;
                                     if d > 0.2 {
-                                        let c = d * weight;
-                                        adj[pid].push(Edge { to: id, dist_m: d, cost: c, street: feat.name.clone() });
-                                        adj[id].push(Edge { to: pid, dist_m: d, cost: c, street: feat.name.clone() });
+                                        let ts = d / speed_mps;
+                                        let c = ts * mult;
+                                        adj[pid].push(Edge {
+                                            to: id,
+                                            dist_m: d,
+                                            time_sec: ts,
+                                            cost: c,
+                                            street: street_name.clone(),
+                                        });
+                                        adj[id].push(Edge {
+                                            to: pid,
+                                            dist_m: d,
+                                            time_sec: ts,
+                                            cost: c,
+                                            street: street_name.clone(),
+                                        });
                                     }
                                     pid = id;
                                 }
                             }
                             prev_pt = Some((lon, lat, pid));
                         } else {
-                            let id = get_or_add(lon, lat, rid, &mut nodes, &mut node_road_id, &mut adj, &mut key_to_node);
+                            let k = quant_k(lon, lat, layer);
+                            let id = if let Some(&existing) = key_to_node.get(&k) {
+                                existing
+                            } else {
+                                let nid = nodes.len();
+                                nodes.push([lon, lat]);
+                                node_road_id.push(rid);
+                                node_layer.push(layer);
+                                adj.push(Vec::new());
+                                key_to_node.insert(k, nid);
+                                nid
+                            };
                             prev_pt = Some((lon, lat, id));
                         }
                     }
                 }
             }
+        };
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                ingest_tile(base_z, tx, ty, subdiv_m);
+            }
         }
-    }
 
-    if nodes.is_empty() {
-        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
-    }
+        // When using z=13 for long routes, also pull the local z=14 tile(s) at the anchor/endpoint(s)
+        // so residential clusters (like Tokyo Riverside / PIK 2) connect smoothly into z=13 arterials!
+        if !use_z14 && !local_z14_anchors.is_empty() {
+            let mut z14_tiles: HashSet<(u32, u32)> = HashSet::new();
+            for &[alon, alat] in local_z14_anchors {
+                z14_tiles.insert(lonlat_to_tile_u32(14, alon, alat));
+            }
+            for (tx, ty) in z14_tiles {
+                ingest_tile(14, tx, ty, 32.0);
+            }
+        }
 
-    // Build spatial hash (~22 m buckets) and weld intersections / crosswalks between DIFFERENT roads within 16 m
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(nodes.len() / 2);
-    for (id, &[lon, lat]) in nodes.iter().enumerate() {
-        grid.entry(cell_key(lon, lat)).or_default().push(id);
-    }
+        if nodes.is_empty() {
+            return None;
+        }
 
-    let n_orig = nodes.len();
-    for u in 0..n_orig {
-        let (ulon, ulat) = (nodes[u][0], nodes[u][1]);
-        let urid = node_road_id[u];
-        let (cx, cy) = cell_key(ulon, ulat);
-        let mut best: Option<(usize, f32)> = None;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(bucket) = grid.get(&(cx + dx, cy + dy)) {
-                    for &v in bucket {
-                        if v <= u || node_road_id[v] == urid {
-                            continue;
-                        }
-                        let d = haversine_m(ulon, ulat, nodes[v][0], nodes[v][1]) as f32;
-                        if d <= 16.0 && best.map_or(true, |(_, bd)| d < bd) {
-                            best = Some((v, d));
+        // Build spatial hash and weld nearby intersections between DIFFERENT roads,
+        // respecting elevation/access layers (never weld surface road directly to motorway!).
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(nodes.len() / 2);
+        for (id, &[lon, lat]) in nodes.iter().enumerate() {
+            grid.entry(cell_k(lon, lat)).or_default().push(id);
+        }
+
+        let n_orig = nodes.len();
+        let weld_speed = match profile {
+            AccessProfile::Walk | AccessProfile::Auto => 1.25f32,
+            AccessProfile::RideNoToll => 6.0,
+            AccessProfile::DriveToll => 6.0,
+        };
+
+        for u in 0..n_orig {
+            let (ulon, ulat) = (nodes[u][0], nodes[u][1]);
+            let urid = node_road_id[u];
+            let ulay = node_layer[u];
+            let (cx, cy) = cell_k(ulon, ulat);
+            let mut best_same: Option<(usize, f32)> = None;
+            let mut best_ramp: Option<(usize, f32)> = None;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy)) {
+                        for &v in bucket {
+                            if v <= u || node_road_id[v] == urid {
+                                continue;
+                            }
+                            let vlay = node_layer[v];
+                            if !layers_can_weld(ulay, vlay) {
+                                continue;
+                            }
+                            let d = haversine_m(ulon, ulat, nodes[v][0], nodes[v][1]) as f32;
+                            if d > weld_m {
+                                continue;
+                            }
+                            if ulay == vlay {
+                                if best_same.map_or(true, |(_, bd)| d < bd) {
+                                    best_same = Some((v, d));
+                                }
+                            } else if best_ramp.map_or(true, |(_, bd)| d < bd) {
+                                best_ramp = Some((v, d));
+                            }
                         }
                     }
                 }
             }
-        }
-        if let Some((v, d)) = best {
-            if !adj[u].iter().any(|e| e.to == v) {
-                let c = d * 1.15 + 2.0;
-                adj[u].push(Edge { to: v, dist_m: d, cost: c, street: String::new() });
-                adj[v].push(Edge { to: u, dist_m: d, cost: c, street: String::new() });
+            for cand in [best_same, best_ramp].into_iter().flatten() {
+                let (v, d) = cand;
+                if !adj[u].iter().any(|e| e.to == v) {
+                    let ts = d / weld_speed;
+                    let c = ts * 1.15 + 1.5;
+                    adj[u].push(Edge { to: v, dist_m: d, time_sec: ts, cost: c, street: String::new() });
+                    adj[v].push(Edge { to: u, dist_m: d, time_sec: ts, cost: c, street: String::new() });
+                }
             }
         }
+
+        Some(Self { nodes, node_layer, adj, n_orig })
     }
 
-    // Add virtual Start and Goal nodes connected to the k=6 nearest road nodes within 350 m
-    let start_id = nodes.len();
-    nodes.push([from_lon, from_lat]);
-    adj.push(Vec::new());
-    let goal_id = nodes.len();
-    nodes.push([to_lon, to_lat]);
-    adj.push(Vec::new());
+    fn add_virtual_node(&mut self, lon: f64, lat: f64, max_r: f64, profile: AccessProfile, outgoing_only: bool) -> usize {
+        let vid = self.nodes.len();
+        self.nodes.push([lon, lat]);
+        self.node_layer.push(0);
+        self.adj.push(Vec::new());
 
-    let connect_nearest = |src_id: usize, slon: f64, slat: f64, nodes: &[[f64; 2]], adj: &mut [Vec<Edge>], max_r: f64| {
-        let mut cands: Vec<(usize, f64)> = Vec::new();
-        for (id, &[lon, lat]) in nodes.iter().enumerate().take(n_orig) {
-            // Fast bounding-box prefilter
-            if (lon - slon).abs() > 0.004 || (lat - slat).abs() > 0.004 {
+        let deg_pad = (max_r / 100_000.0).max(0.004);
+        let mut surface_cands: Vec<(usize, f64)> = Vec::new();
+        let mut any_cands: Vec<(usize, f64)> = Vec::new();
+        for (id, &[nlon, nlat]) in self.nodes.iter().enumerate().take(self.n_orig) {
+            if (nlon - lon).abs() > deg_pad || (nlat - lat).abs() > deg_pad {
                 continue;
             }
-            let d = haversine_m(slon, slat, lon, lat);
+            let d = haversine_m(lon, lat, nlon, nlat);
             if d <= max_r {
-                cands.push((id, d));
+                if self.node_layer[id] == 0 {
+                    surface_cands.push((id, d));
+                } else {
+                    any_cands.push((id, d));
+                }
             }
         }
+        let mut cands = if !surface_cands.is_empty() { surface_cands } else { any_cands };
         cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        let access_speed = match profile {
+            AccessProfile::Walk | AccessProfile::Auto => 1.25f32,
+            AccessProfile::RideNoToll => 4.5,
+            AccessProfile::DriveToll => 4.5,
+        };
         for (id, d) in cands.into_iter().take(6) {
             let df = d as f32;
-            let c = df * 1.15;
-            adj[src_id].push(Edge { to: id, dist_m: df, cost: c, street: String::new() });
-            adj[id].push(Edge { to: src_id, dist_m: df, cost: c, street: String::new() });
+            let ts = df / access_speed;
+            let c = ts * 1.15;
+            if outgoing_only {
+                self.adj[vid].push(Edge { to: id, dist_m: df, time_sec: ts, cost: c, street: String::new() });
+            } else {
+                self.adj[id].push(Edge { to: vid, dist_m: df, time_sec: ts, cost: c, street: String::new() });
+            }
         }
-    };
+        vid
+    }
+}
 
-    connect_nearest(start_id, from_lon, from_lat, &nodes, &mut adj, 350.0);
-    connect_nearest(goal_id, to_lon, to_lat, &nodes, &mut adj, 350.0);
+/// Compute a single street-following route under any `AccessProfile` (`Walk`, `RideNoToll`, `DriveToll`).
+pub fn compute_street_route(
+    archive: &PmTilesArchive,
+    from_lon: f64,
+    from_lat: f64,
+    to_lon: f64,
+    to_lat: f64,
+    profile: AccessProfile,
+) -> Option<StreetRouteResult> {
+    let direct_m = haversine_m(from_lon, from_lat, to_lon, to_lat);
+    if direct_m < 18.0 || direct_m > 32_000.0 {
+        return None;
+    }
+    let eff = profile.resolve_for_distance(direct_m);
+    let mut graph = RoadGraph::build(
+        archive,
+        from_lon.min(to_lon),
+        from_lat.min(to_lat),
+        from_lon.max(to_lon),
+        from_lat.max(to_lat),
+        &[[from_lon, from_lat], [to_lon, to_lat]],
+        eff,
+        false,
+    )?;
 
-    if adj[start_id].is_empty() || adj[goal_id].is_empty() {
-        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
+    let snap_r = if direct_m > 4000.0 { 700.0 } else { 350.0 };
+    let start_id = graph.add_virtual_node(from_lon, from_lat, snap_r, eff, true);
+    let goal_id = graph.add_virtual_node(to_lon, to_lat, snap_r, eff, false);
+    if graph.adj[start_id].is_empty() {
+        return None;
     }
 
-    // Run A* from start_id to goal_id
-    let total_nodes = nodes.len();
+    let max_spd = max_profile_speed_mps(eff);
+    let total_nodes = graph.nodes.len();
     let mut g_score = vec![f32::INFINITY; total_nodes];
-    let mut prev: Vec<Option<(usize, String, f32)>> = vec![None; total_nodes];
+    let mut prev: Vec<Option<(usize, f32, f32)>> = vec![None; total_nodes];
     let mut heap = BinaryHeap::new();
 
     g_score[start_id] = 0.0;
-    heap.push(State {
-        f: direct_m as f32,
-        g: 0.0,
-        node: start_id,
-    });
+    heap.push(State { f: (direct_m as f32) / max_spd, g: 0.0, node: start_id });
 
     let mut found = false;
     while let Some(State { g, node: u, .. }) = heap.pop() {
@@ -424,12 +673,264 @@ pub fn compute_walk_route(
         if g > g_score[u] + 1e-3 {
             continue;
         }
-        for e in &adj[u] {
+        for e in &graph.adj[u] {
+            let ng = g + e.cost;
+            if ng < g_score[e.to] {
+                g_score[e.to] = ng;
+                prev[e.to] = Some((u, e.dist_m, e.time_sec));
+                let h = (haversine_m(graph.nodes[e.to][0], graph.nodes[e.to][1], to_lon, to_lat) as f32) / max_spd;
+                heap.push(State { f: ng + h, g: ng, node: e.to });
+            }
+        }
+    }
+
+    if !found {
+        return None;
+    }
+
+    let mut rev_pts: Vec<[f64; 2]> = Vec::new();
+    let mut cur = goal_id;
+    let mut total_m = 0.0f64;
+    let mut total_sec = 0.0f64;
+    while cur != start_id {
+        rev_pts.push(graph.nodes[cur]);
+        if let Some((p, dm, ts)) = prev[cur] {
+            total_m += dm as f64;
+            total_sec += ts as f64;
+            cur = p;
+        } else {
+            break;
+        }
+    }
+    rev_pts.push(graph.nodes[start_id]);
+    rev_pts.reverse();
+
+    if total_m > (direct_m * 3.8).max(direct_m + 1200.0) {
+        return None;
+    }
+
+    let eps = if direct_m > 4000.0 { 10.0 } else { 3.0 };
+    let poly = simplify_polyline(&rev_pts, eps);
+
+    Some(StreetRouteResult {
+        distance_m: total_m.round() as i32,
+        duration_sec: total_sec.round().max(15.0) as i32,
+        polyline: poly,
+        is_street_routed: true,
+    })
+}
+
+/// Batch multi-target Dijkstra: decodes the shared PMTiles bounding box ONCE and routes from `anchor`
+/// to all reachable `targets` under `profile`. Ideal for ranking 20+ AMARI candidate stops in < 40 ms!
+pub fn compute_street_routes_many(
+    archive: &PmTilesArchive,
+    anchor: [f64; 2],
+    targets: &[[f64; 2]],
+    profile: AccessProfile,
+) -> Vec<(usize, StreetRouteResult)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut min_lon = anchor[0];
+    let mut max_lon = anchor[0];
+    let mut min_lat = anchor[1];
+    let mut max_lat = anchor[1];
+    for &[lon, lat] in targets {
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+    }
+
+    let Some(mut graph) = RoadGraph::build(
+        archive,
+        min_lon,
+        min_lat,
+        max_lon,
+        max_lat,
+        &[anchor],
+        profile,
+        false,
+    ) else {
+        return Vec::new();
+    };
+
+    let start_id = graph.add_virtual_node(anchor[0], anchor[1], 750.0, profile, true);
+    if graph.adj[start_id].is_empty() {
+        return Vec::new();
+    }
+
+    let mut goal_to_target: HashMap<usize, usize> = HashMap::with_capacity(targets.len());
+    for (i, &[tlon, tlat]) in targets.iter().enumerate() {
+        let gid = graph.add_virtual_node(tlon, tlat, 700.0, profile, false);
+        goal_to_target.insert(gid, i);
+    }
+
+    let total_nodes = graph.nodes.len();
+    let mut g_score = vec![f32::INFINITY; total_nodes];
+    let mut prev: Vec<Option<(usize, f32, f32)>> = vec![None; total_nodes];
+    let mut heap = BinaryHeap::new();
+
+    g_score[start_id] = 0.0;
+    heap.push(State { f: 0.0, g: 0.0, node: start_id });
+
+    let mut settled_goals: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    let mut best_goal_cost = f32::INFINITY;
+
+    while let Some(State { g, node: u, .. }) = heap.pop() {
+        if g > g_score[u] + 1e-3 {
+            continue;
+        }
+        // Early stop once we have 16+ reachable stops and cost exceeds 1.85x the closest stop
+        if settled_goals.len() >= 16 && g > best_goal_cost * 1.85 {
+            break;
+        }
+        if let Some(&tidx) = goal_to_target.get(&u) {
+            settled_goals.push((tidx, u));
+            if g < best_goal_cost {
+                best_goal_cost = g;
+            }
+            if settled_goals.len() >= targets.len() {
+                break;
+            }
+            continue; // virtual goal node has no outgoing edges
+        }
+        for e in &graph.adj[u] {
+            let ng = g + e.cost;
+            if ng < g_score[e.to] {
+                g_score[e.to] = ng;
+                prev[e.to] = Some((u, e.dist_m, e.time_sec));
+                heap.push(State { f: ng, g: ng, node: e.to });
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(settled_goals.len());
+    for (tidx, gid) in settled_goals {
+        let mut rev_pts: Vec<[f64; 2]> = Vec::new();
+        let mut cur = gid;
+        let mut total_m = 0.0f64;
+        let mut total_sec = 0.0f64;
+        while cur != start_id {
+            rev_pts.push(graph.nodes[cur]);
+            if let Some((p, dm, ts)) = prev[cur] {
+                total_m += dm as f64;
+                total_sec += ts as f64;
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        rev_pts.push(graph.nodes[start_id]);
+        rev_pts.reverse();
+        let direct_m = haversine_m(anchor[0], anchor[1], targets[tidx][0], targets[tidx][1]);
+        if total_m > (direct_m * 4.0).max(direct_m + 2000.0) {
+            continue;
+        }
+        let poly = simplify_polyline(&rev_pts, 10.0);
+        results.push((
+            tidx,
+            StreetRouteResult {
+                distance_m: total_m.round() as i32,
+                duration_sec: total_sec.round().max(15.0) as i32,
+                polyline: poly,
+                is_street_routed: true,
+            },
+        ));
+    }
+
+    results
+}
+
+/// Shareable `StreetAccessRouter` backed by the bundled offline `jakarta.pmtiles`.
+pub struct PmTilesStreetRouter {
+    archive: Arc<PmTilesArchive>,
+}
+
+impl PmTilesStreetRouter {
+    pub fn new(archive: Arc<PmTilesArchive>) -> Self {
+        Self { archive }
+    }
+
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        let arch = PmTilesArchive::open(path)?;
+        Ok(Self { archive: Arc::new(arch) })
+    }
+}
+
+impl StreetAccessRouter for PmTilesStreetRouter {
+    fn route_access(&self, from: [f64; 2], to: [f64; 2], profile: AccessProfile) -> Option<StreetRouteResult> {
+        compute_street_route(&self.archive, from[0], from[1], to[0], to[1], profile)
+    }
+
+    fn route_many(
+        &self,
+        anchor: [f64; 2],
+        targets: &[[f64; 2]],
+        profile: AccessProfile,
+    ) -> Vec<(usize, StreetRouteResult)> {
+        compute_street_routes_many(&self.archive, anchor, targets, profile)
+    }
+}
+
+/// Compute a real street-level walking route with turn-by-turn voice instructions directly from `jakarta.pmtiles`.
+pub fn compute_walk_route(
+    archive: &PmTilesArchive,
+    from_lon: f64,
+    from_lat: f64,
+    to_lon: f64,
+    to_lat: f64,
+    target_name: &str,
+) -> WalkRoute {
+    let direct_m = haversine_m(from_lon, from_lat, to_lon, to_lat);
+    if direct_m < 18.0 || direct_m > 32_000.0 {
+        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
+    }
+
+    let Some(mut graph) = RoadGraph::build(
+        archive,
+        from_lon.min(to_lon),
+        from_lat.min(to_lat),
+        from_lon.max(to_lon),
+        from_lat.max(to_lat),
+        &[[from_lon, from_lat], [to_lon, to_lat]],
+        AccessProfile::Walk,
+        true,
+    ) else {
+        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
+    };
+
+    let snap_r = if direct_m > 4000.0 { 700.0 } else { 350.0 };
+    let start_id = graph.add_virtual_node(from_lon, from_lat, snap_r, AccessProfile::Walk, true);
+    let goal_id = graph.add_virtual_node(to_lon, to_lat, snap_r, AccessProfile::Walk, false);
+    if graph.adj[start_id].is_empty() {
+        return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
+    }
+
+    let max_spd = max_profile_speed_mps(AccessProfile::Walk);
+    let total_nodes = graph.nodes.len();
+    let mut g_score = vec![f32::INFINITY; total_nodes];
+    let mut prev: Vec<Option<(usize, String, f32)>> = vec![None; total_nodes];
+    let mut heap = BinaryHeap::new();
+
+    g_score[start_id] = 0.0;
+    heap.push(State { f: (direct_m as f32) / max_spd, g: 0.0, node: start_id });
+
+    let mut found = false;
+    while let Some(State { g, node: u, .. }) = heap.pop() {
+        if u == goal_id {
+            found = true;
+            break;
+        }
+        if g > g_score[u] + 1e-3 {
+            continue;
+        }
+        for e in &graph.adj[u] {
             let ng = g + e.cost;
             if ng < g_score[e.to] {
                 g_score[e.to] = ng;
                 prev[e.to] = Some((u, e.street.clone(), e.dist_m));
-                let h = haversine_m(nodes[e.to][0], nodes[e.to][1], to_lon, to_lat) as f32;
+                let h = (haversine_m(graph.nodes[e.to][0], graph.nodes[e.to][1], to_lon, to_lat) as f32) / max_spd;
                 heap.push(State { f: ng + h, g: ng, node: e.to });
             }
         }
@@ -439,13 +940,12 @@ pub fn compute_walk_route(
         return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
     }
 
-    // Reconstruct path (nodes + edge street names + edge distances)
     let mut rev_pts: Vec<[f64; 2]> = Vec::new();
     let mut rev_streets: Vec<String> = Vec::new();
     let mut cur = goal_id;
     let mut total_m = 0.0f64;
     while cur != start_id {
-        rev_pts.push(nodes[cur]);
+        rev_pts.push(graph.nodes[cur]);
         if let Some((p, st, dm)) = &prev[cur] {
             rev_streets.push(st.clone());
             total_m += *dm as f64;
@@ -454,12 +954,11 @@ pub fn compute_walk_route(
             break;
         }
     }
-    rev_pts.push(nodes[start_id]);
+    rev_pts.push(graph.nodes[start_id]);
     rev_pts.reverse();
     rev_streets.reverse();
 
-    // Sanity check: if street route is absurdly > 3.5x direct distance (broken tile graph), use direct fallback
-    if total_m > (direct_m * 3.5).max(direct_m + 600.0) {
+    if total_m > (direct_m * 3.8).max(direct_m + 1200.0) {
         return build_direct_fallback(from_lon, from_lat, to_lon, to_lat, target_name);
     }
 
@@ -973,5 +1472,84 @@ mod tests {
             println!("  step {}: [{}] {}", i + 1, s.maneuver.arrow(), s.instruction_id);
         }
         assert!(r3.is_street_routed, "should find real street path in PIK 2");
+    }
+
+    #[test]
+    fn test_pik2_amari_3_profiles_and_pluit_ranking() {
+        let pm = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/jakarta.pmtiles");
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !pm.is_file() || !db.is_file() {
+            return;
+        }
+        let street_router = Arc::new(PmTilesStreetRouter::open(pm).expect("open pmtiles"));
+        let router = jak_router::TransitRouter::open(db)
+            .expect("open db")
+            .with_street_router(street_router.clone());
+
+        // Compare real street routes from PIK 2 (106.696259, -6.039902) to key AMARI stops
+        let pik2 = [106.696259, -6.039902];
+        let stops = [
+            ("Pluit", [106.79037, -6.11580]),
+            ("Penjaringan", [106.79203, -6.12631]),
+            ("Sumur Bor", [106.71929, -6.15305]),
+            ("Kalideres", [106.70550, -6.15441]),
+            ("Rawa Buaya", [106.72619, -6.15392]),
+        ];
+        let coords: Vec<[f64; 2]> = stops.iter().map(|s| s.1).collect();
+
+        for profile in [AccessProfile::Walk, AccessProfile::RideNoToll, AccessProfile::DriveToll] {
+            let t0 = Instant::now();
+            let mut res = street_router.route_many(pik2, &coords, profile);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            res.sort_by_key(|(_, r)| r.duration_sec);
+            println!("\n=== PIK 2 -> AMARI stops ({:?}) in {:.1} ms ===", profile, ms);
+            for (idx, r) in &res {
+                println!(
+                    "  {:14} : {:5.2} km | {:3} min | {:3} pts | street={}",
+                    stops[*idx].0,
+                    r.distance_m as f64 / 1000.0,
+                    (r.duration_sec as f64 / 60.0).round() as i32,
+                    r.polyline.len(),
+                    r.is_street_routed
+                );
+            }
+            assert!(!res.is_empty(), "should find street routes for {:?}", profile);
+        }
+
+        // End-to-end RAPTOR test: Pluit -> Blok M directly at 23:00 vs PIK 2 -> Blok M at 23:00
+        let direct_pluit = router.find_route("Pluit", "Blok M", &jak_router::RouteQueryOptions {
+            time_str: Some("23:00".to_string()),
+            ..Default::default()
+        });
+        println!("\n=== DIRECT find_route(Pluit -> Blok M @ 23:00) ===");
+        for opt in &direct_pluit.options {
+            let legs: Vec<String> = opt.legs.iter().map(|l| format!("{}({}->{}, {}m)", l.route, l.board_stop, l.alight_stop, l.est_ride_min)).collect();
+            println!("  Opt {}: {} min, Rp {} | {}", opt.option, opt.est_total_min, opt.est_fare_idr, legs.join(" -> "));
+        }
+
+        // End-to-end RAPTOR test: PIK 2 -> Blok M at 23:00 WIB under all 3 profiles
+        for profile in [AccessProfile::Auto, AccessProfile::RideNoToll, AccessProfile::DriveToll, AccessProfile::Walk] {
+            let opts = jak_router::RouteQueryOptions {
+                time_str: Some("23:00".to_string()),
+                access_profile: profile,
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let resp = router.find_route("PIK 2", "Blok M", &opts);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("\n=== find_route(PIK 2 -> Blok M @ 23:00, {:?}) in {:.1} ms ===", profile, ms);
+            println!("  warning: {:?}", resp.warning);
+            for opt in &resp.options {
+                let legs: Vec<String> = opt.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect();
+                let ws_info = opt.walk_start.as_ref().map(|w| {
+                    format!("{} {:.1}km {}m [{}] pts={}", w.label, w.walk_m as f64 / 1000.0, w.walk_min, w.access_mode, w.polyline.len())
+                }).unwrap_or_default();
+                println!("  Opt {}: {} min, Rp {}, ws=[{}] | {}", opt.option, opt.est_total_min, opt.est_fare_idr, ws_info, legs.join(" -> "));
+            }
+            assert_eq!(resp.status, "ok");
+            assert!(!resp.options.is_empty());
+            let ws0 = resp.options[0].walk_start.as_ref().expect("walk_start present");
+            assert!(ws0.polyline.len() >= 10, "should have real street-following polyline, got {}", ws0.polyline.len());
+        }
     }
 }

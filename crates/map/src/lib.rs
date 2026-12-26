@@ -113,7 +113,7 @@ fn fill_polygon_layer(pm: &mut Pixmap, layer: &MvtLayer, scale: f32, color: Colo
     }
 }
 
-fn stroke_roads(pm: &mut Pixmap, layer: &MvtLayer, scale: f32, z: u8, theme: MapTheme) {
+fn stroke_roads(pm: &mut Pixmap, layer: &MvtLayer, scale: f32, z: u8, tile_px: u32, theme: MapTheme) {
     let (minor_c, major_c, hwy_c) = match theme {
         MapTheme::AmoledBlack => (
             Color::from_rgba8(24, 24, 28, 255),
@@ -127,11 +127,12 @@ fn stroke_roads(pm: &mut Pixmap, layer: &MvtLayer, scale: f32, z: u8, theme: Map
         ),
     };
 
+    let px_s = (tile_px as f32 / 384.0).clamp(0.85, 2.0);
     // Draw minor -> major -> highway in order for clean layering
     let passes: [(&[&str], Color, f32); 3] = [
-        (&["minor_road", "other", "path"], minor_c, if z >= 13 { 1.4 } else { 0.8 }),
-        (&["major_road", "medium_road", "rail"], major_c, if z >= 13 { 2.6 } else { 1.7 }),
-        (&["highway", "motorway", "trunk"], hwy_c, if z >= 13 { 4.0 } else { 2.8 }),
+        (&["minor_road", "other", "path"], minor_c, (if z >= 13 { 1.45 } else { 0.85 }) * px_s),
+        (&["major_road", "medium_road", "rail"], major_c, (if z >= 13 { 2.65 } else { 1.75 }) * px_s),
+        (&["highway", "motorway", "trunk"], hwy_c, (if z >= 13 { 4.1 } else { 2.85 }) * px_s),
     ];
 
     for (kinds, col, width) in passes {
@@ -176,6 +177,7 @@ struct NavTileGeom {
     roads_minor: Option<SkiaPath>,
     roads_major: Option<SkiaPath>,
     roads_hwy: Option<SkiaPath>,
+    places: Vec<PlaceLabel>,
 }
 
 fn build_poly_path(layer: &MvtLayer, kind_filter: Option<&[&str]>) -> Option<SkiaPath> {
@@ -203,7 +205,7 @@ fn build_poly_path(layer: &MvtLayer, kind_filter: Option<&[&str]>) -> Option<Ski
     pb.finish()
 }
 
-fn build_nav_tile_geom(layers: &HashMap<String, MvtLayer>) -> NavTileGeom {
+fn build_nav_tile_geom(layers: &HashMap<String, MvtLayer>, z: u8, tx: u32, ty: u32) -> NavTileGeom {
     let (extent_lu, parks) = match layers.get("landuse") {
         Some(lu) => (
             lu.extent,
@@ -247,6 +249,26 @@ fn build_nav_tile_geom(layers: &HashMap<String, MvtLayer>) -> NavTileGeom {
         }
         None => (4096.0, None, None, None),
     };
+    let mut places = Vec::new();
+    if let Some(pl) = layers.get("places") {
+        for feat in &pl.features {
+            if feat.geom_type != 1 || feat.name.is_empty() {
+                continue;
+            }
+            let rank = match feat.kind.as_str() {
+                "city" | "state" => 0,
+                "town" | "suburb" | "locality" => 1,
+                "neighbourhood" | "quarter" => 2,
+                _ => continue,
+            };
+            if let Some(pt) = feat.rings.first().and_then(|r| r.first()) {
+                let fx = tx as f64 + (pt[0] as f64 / pl.extent as f64);
+                let fy = ty as f64 + (pt[1] as f64 / pl.extent as f64);
+                let (lon, lat) = tile_xy_to_lonlat(z, fx, fy);
+                places.push(PlaceLabel { name: feat.name.clone(), lon, lat, rank });
+            }
+        }
+    }
     NavTileGeom {
         extent_lu,
         parks,
@@ -258,11 +280,12 @@ fn build_nav_tile_geom(layers: &HashMap<String, MvtLayer>) -> NavTileGeom {
         roads_minor,
         roads_major,
         roads_hwy,
+        places,
     }
 }
 
 pub struct MapEngine {
-    archive: PmTilesArchive,
+    archive: Arc<PmTilesArchive>,
     nav_cache: Mutex<Vec<((u8, u32, u32), Arc<NavTileGeom>)>>,
 }
 
@@ -320,9 +343,13 @@ pub fn nav_project_point(
 impl MapEngine {
     pub fn open(pmtiles_path: &Path) -> Result<Self, String> {
         Ok(Self {
-            archive: PmTilesArchive::open(pmtiles_path)?,
+            archive: Arc::new(PmTilesArchive::open(pmtiles_path)?),
             nav_cache: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn street_router(&self) -> Arc<walk::PmTilesStreetRouter> {
+        Arc::new(walk::PmTilesStreetRouter::new(Arc::clone(&self.archive)))
     }
 
     fn get_nav_tile_cached(&self, z: u8, x: u32, y: u32) -> Option<Arc<NavTileGeom>> {
@@ -336,7 +363,7 @@ impl MapEngine {
         }
         let bytes = self.archive.get_tile(z, x, y).ok()??;
         let layers = decode_mvt(&bytes);
-        let geom = Arc::new(build_nav_tile_geom(&layers));
+        let geom = Arc::new(build_nav_tile_geom(&layers, z, x, y));
         if let Ok(mut cache) = self.nav_cache.lock() {
             if cache.len() >= 96 {
                 cache.remove(0);
@@ -768,6 +795,109 @@ impl MapEngine {
         };
         pm.fill(bg);
 
+        // High-zoom crisp vector overzoom (z = 15..=19): rasterize virtual sub-tiles directly
+        // from the cached z=14 vector SkiaPaths so zooming in stays 100% razor-sharp at native DPI!
+        if key.z > 14 {
+            let shift = (key.z - 14).min(6);
+            let scale = (1u32 << shift) as f32;
+            let src_x = key.x >> shift;
+            let src_y = key.y >> shift;
+            let mask = (1u32 << shift) - 1;
+            let sub_x = (key.x & mask) as f32;
+            let sub_y = (key.y & mask) as f32;
+            let mut labels = Vec::new();
+
+            if let Some(geom) = self.get_nav_tile_cached(14, src_x, src_y) {
+                let tpx = tile_px as f32;
+                let make_tf = |ext: f32| -> Transform {
+                    let s = (tpx * scale) / ext;
+                    Transform::from_row(s, 0.0, 0.0, s, -sub_x * tpx, -sub_y * tpx)
+                };
+
+                let (park_c, water_c, bldg_c, minor_c, major_c, hwy_c) = match key.theme {
+                    MapTheme::AmoledBlack => (
+                        Color::from_rgba8(10, 22, 14, 255),
+                        Color::from_rgba8(12, 18, 26, 255),
+                        Color::from_rgba8(18, 20, 25, 255),
+                        Color::from_rgba8(34, 38, 48, 255),
+                        Color::from_rgba8(58, 64, 78, 255),
+                        Color::from_rgba8(88, 96, 114, 255),
+                    ),
+                    MapTheme::PureWhite => (
+                        Color::from_rgba8(232, 245, 235, 255),
+                        Color::from_rgba8(216, 235, 252, 255),
+                        Color::from_rgba8(238, 240, 244, 255),
+                        Color::from_rgba8(220, 224, 232, 255),
+                        Color::from_rgba8(198, 204, 214, 255),
+                        Color::from_rgba8(168, 176, 190, 255),
+                    ),
+                };
+
+                if let Some(pth) = &geom.parks {
+                    let mut p = Paint::default();
+                    p.set_color(park_c);
+                    p.anti_alias = true;
+                    pm.fill_path(pth, &p, FillRule::EvenOdd, make_tf(geom.extent_lu), None);
+                }
+                if let Some(pth) = &geom.water {
+                    let mut p = Paint::default();
+                    p.set_color(water_c);
+                    p.anti_alias = true;
+                    pm.fill_path(pth, &p, FillRule::EvenOdd, make_tf(geom.extent_wa), None);
+                }
+                if let Some(pth) = &geom.buildings {
+                    let mut p = Paint::default();
+                    p.set_color(bldg_c);
+                    p.anti_alias = true;
+                    pm.fill_path(pth, &p, FillRule::EvenOdd, make_tf(geom.extent_bldg), None);
+                }
+
+                let rd_tf = make_tf(geom.extent_rd);
+                let inv_s = geom.extent_rd / (tpx * scale);
+                let px_s = (tpx / 384.0).clamp(0.85, 2.0);
+                let oz_grow = 1.0 + (key.z - 14) as f32 * 0.45;
+                let mut stroke_rd = |pth_opt: &Option<SkiaPath>, col: Color, w_base: f32| {
+                    let Some(pth) = pth_opt else { return };
+                    let mut p = Paint::default();
+                    p.set_color(col);
+                    p.anti_alias = true;
+                    pm.stroke_path(
+                        pth,
+                        &p,
+                        &Stroke {
+                            width: (w_base * oz_grow * px_s) * inv_s,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Default::default()
+                        },
+                        rd_tf,
+                        None,
+                    );
+                };
+                stroke_rd(&geom.roads_minor, minor_c, 1.7);
+                stroke_rd(&geom.roads_major, major_c, 3.1);
+                stroke_rd(&geom.roads_hwy, hwy_c, 4.6);
+
+                // Include only place labels that fall inside this specific virtual sub-tile
+                let n = 2.0_f64.powi(key.z as i32);
+                for pl in &geom.places {
+                    let tx = (((pl.lon + 180.0) / 360.0) * n).floor() as u32;
+                    let lr = pl.lat.clamp(-85.0, 85.0).to_radians();
+                    let ty = (((1.0 - (lr.tan() + 1.0 / lr.cos()).ln() / std::f64::consts::PI) * 0.5) * n).floor() as u32;
+                    if tx == key.x && ty == key.y {
+                        labels.push(pl.clone());
+                    }
+                }
+            }
+
+            return RasterTile {
+                width: tile_px,
+                height: tile_px,
+                rgba: pm.data().to_vec(),
+                labels,
+            };
+        }
+
         let mut labels = Vec::new();
         if let Ok(Some(bytes)) = self.archive.get_tile(key.z, key.x, key.y) {
             let layers = decode_mvt(&bytes);
@@ -803,7 +933,7 @@ impl MapEngine {
 
             if let Some(roads) = layers.get("roads") {
                 let s = tile_px as f32 / roads.extent;
-                stroke_roads(&mut pm, roads, s, key.z, key.theme);
+                stroke_roads(&mut pm, roads, s, key.z, tile_px, key.theme);
             }
 
             if let Some(places) = layers.get("places") {
@@ -928,39 +1058,93 @@ pub fn rasterize_route_overlay(
         );
     }
 
-    // 2. Dashed emerald walks & skybridges
-    let mut walk_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    // 2. Street-following access legs (Walk / Ride No Toll / Drive Toll) & transfer walks
+    let draw_access_poly = |pm: &mut Pixmap, pts: &[[f64; 2]], mode: &str, is_amari: bool| {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = to_px(pts[0][0], pts[0][1]);
+        pb.move_to(x0, y0);
+        for pt in &pts[1..] {
+            let (x, y) = to_px(pt[0], pt[1]);
+            pb.line_to(x, y);
+        }
+        let Some(path) = pb.finish() else { return };
+
+        let (col, dash_pat, width_core) = match mode {
+            "ride_no_toll" => (
+                Color::from_rgba8(245, 158, 11, 255), // vivid amber for riding (avoid tolls)
+                StrokeDash::new(vec![12.0 * s, 6.0 * s], 0.0),
+                4.8 * s,
+            ),
+            "drive_toll" => (
+                Color::from_rgba8(56, 189, 248, 255), // vivid sky-blue for driving (allow tolls)
+                None,
+                5.0 * s,
+            ),
+            _ => (
+                if is_amari {
+                    Color::from_rgba8(245, 158, 11, 255)
+                } else {
+                    Color::from_rgba8(16, 185, 129, 255) // emerald for walking
+                },
+                StrokeDash::new(vec![8.0 * s, 7.0 * s], 0.0),
+                4.2 * s,
+            ),
+        };
+
+        // Subtle casing so street-following access path stays super readable on AMOLED & White themes
+        let mut p_case = Paint::default();
+        p_case.set_color(casing_col);
+        p_case.anti_alias = true;
+        pm.stroke_path(
+            &path,
+            &p_case,
+            &Stroke {
+                width: width_core + 4.0 * s,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                dash: dash_pat.clone(),
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+
+        let mut p_core = Paint::default();
+        p_core.set_color(col);
+        p_core.anti_alias = true;
+        pm.stroke_path(
+            &path,
+            &p_core,
+            &Stroke {
+                width: width_core,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                dash: dash_pat,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    };
+
     if let Some(ws) = &route_opt.walk_start {
-        walk_segs.push((ws.from_coord, ws.to_coord));
+        let fallback = [ws.from_coord, ws.to_coord];
+        let pts: &[[f64; 2]] = if ws.polyline.len() >= 2 { &ws.polyline } else { &fallback };
+        draw_access_poly(&mut pm, pts, &ws.access_mode, ws.label.contains("AMARI"));
     }
     for td in &route_opt.transfers_detail {
         if td.walk_m > 0 {
-            walk_segs.push((td.from_coord, td.to_coord));
+            let pts = [td.from_coord, td.to_coord];
+            draw_access_poly(&mut pm, &pts, "walk", false);
         }
     }
     if let Some(we) = &route_opt.walk_end {
-        walk_segs.push((we.from_coord, we.to_coord));
-    }
-
-    let mut p_walk = Paint::default();
-    p_walk.set_color(Color::from_rgba8(16, 185, 129, 255));
-    p_walk.anti_alias = true;
-    let walk_stroke = Stroke {
-        width: 4.0 * s,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        dash: StrokeDash::new(vec![8.0 * s, 7.0 * s], 0.0),
-        ..Default::default()
-    };
-    for (a, b) in walk_segs {
-        let mut pb = PathBuilder::new();
-        let (ax, ay) = to_px(a[0], a[1]);
-        let (bx, by) = to_px(b[0], b[1]);
-        pb.move_to(ax, ay);
-        pb.line_to(bx, by);
-        if let Some(path) = pb.finish() {
-            pm.stroke_path(&path, &p_walk, &walk_stroke, Transform::identity(), None);
-        }
+        let fallback = [we.from_coord, we.to_coord];
+        let pts: &[[f64; 2]] = if we.polyline.len() >= 2 { &we.polyline } else { &fallback };
+        draw_access_poly(&mut pm, pts, &we.access_mode, we.label.contains("AMARI"));
     }
     } // if let Some(route_opt)
 

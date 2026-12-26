@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const TAPOUT_TERMINAL_NAMES: &[&str] = &[
@@ -282,6 +283,7 @@ pub struct SeedStop {
     pub walk_m: i32,
     pub walk_sec: i32,
     pub cross_mode_pen: f64,
+    pub is_motorized: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -325,6 +327,88 @@ pub struct TransferDetail {
     pub to_coord: [f64; 2],
 }
 
+/// Street access routing profile for first-mile / last-mile legs (walk, ride avoiding tolls, drive allowing tolls).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessProfile {
+    /// Automatic: Walk for short access (<= 1.5 km), Ride (avoid tolls) for long access (> 1.5 km, e.g. AMARI).
+    #[default]
+    Auto,
+    /// Walking streets only (footways, residential, non-toll roads; excludes motorways/tolls).
+    Walk,
+    /// Riding / Ojek / Motorcycle avoiding tolls (drivable non-motorway roads; excludes tolls & footways).
+    RideNoToll,
+    /// Driving / Car allowing tolls (includes motorways & toll roads).
+    DriveToll,
+}
+
+impl AccessProfile {
+    pub fn resolve_for_distance(self, straight_m: f64) -> Self {
+        match self {
+            Self::Auto => {
+                if straight_m > 1500.0 {
+                    Self::RideNoToll
+                } else {
+                    Self::Walk
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Walk => "walk",
+            Self::RideNoToll => "ride_no_toll",
+            Self::DriveToll => "drive_toll",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Walk => "Walk",
+            Self::RideNoToll => "Ride (No Toll)",
+            Self::DriveToll => "Drive (Toll)",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "walk" => Self::Walk,
+            "ride_no_toll" | "ride" => Self::RideNoToll,
+            "drive_toll" | "drive" => Self::DriveToll,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Result of routing an access leg along real offline street geometry.
+#[derive(Clone, Debug)]
+pub struct StreetRouteResult {
+    pub distance_m: i32,
+    pub duration_sec: i32,
+    pub polyline: Vec<[f64; 2]>, // [lon, lat]
+    pub is_street_routed: bool,
+}
+
+/// Pluggable offline street router (implemented by `jak-map` using `jakarta.pmtiles`)
+/// so `jak-router` can compute real street distances, durations, and polylines with zero circular crate deps.
+pub trait StreetAccessRouter: Send + Sync {
+    /// Compute a single street-following route from `from` ([lon, lat]) to `to` ([lon, lat]).
+    fn route_access(&self, from: [f64; 2], to: [f64; 2], profile: AccessProfile) -> Option<StreetRouteResult>;
+
+    /// Batch-route from `anchor` ([lon, lat]) to multiple candidate `targets` ([lon, lat]) in a single
+    /// tile-decode + multi-target Dijkstra pass. Returns `(target_index, StreetRouteResult)` for reachable targets.
+    fn route_many(
+        &self,
+        anchor: [f64; 2],
+        targets: &[[f64; 2]],
+        profile: AccessProfile,
+    ) -> Vec<(usize, StreetRouteResult)>;
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalkSegment {
     pub label: String,
@@ -334,6 +418,12 @@ pub struct WalkSegment {
     pub walk_min: i32,
     pub from_coord: [f64; 2],
     pub to_coord: [f64; 2],
+    /// Effective street profile used: "walk", "ride_no_toll", or "drive_toll".
+    #[serde(default)]
+    pub access_mode: String,
+    /// Street-following polyline `[lon, lat]` from `jakarta.pmtiles` (empty falls back to straight segment).
+    #[serde(default)]
+    pub polyline: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -389,6 +479,8 @@ pub struct RouteQueryOptions {
     pub preference: String,
     /// Prefer transferring/boarding closer to a long route's origin terminus for a better chance to get a seat.
     pub prefer_seat: bool,
+    /// Street routing profile for first-mile / last-mile access legs (Auto, Walk, RideNoToll, DriveToll).
+    pub access_profile: AccessProfile,
 }
 
 #[derive(Clone, Debug)]
@@ -413,9 +505,19 @@ pub struct TransitRouter {
     pub transfers: HashMap<String, Vec<(String, i32, i32, bool)>>,
     pub pois: Vec<Poi>,
     pub built_at: String,
+    pub street_router: Option<Arc<dyn StreetAccessRouter>>,
 }
 
 impl TransitRouter {
+    pub fn with_street_router(mut self, router: Arc<dyn StreetAccessRouter>) -> Self {
+        self.street_router = Some(router);
+        self
+    }
+
+    pub fn set_street_router(&mut self, router: Option<Arc<dyn StreetAccessRouter>>) {
+        self.street_router = router;
+    }
+
     pub fn open(db_path: &Path) -> Result<Self, String> {
         let conn = Connection::open(db_path).map_err(|e| format!("open db {}: {e}", db_path.display()))?;
 
@@ -613,6 +715,7 @@ impl TransitRouter {
             transfers,
             pois,
             built_at,
+            street_router: None,
         })
     }
 
@@ -753,6 +856,7 @@ impl TransitRouter {
                 walk_m: wm,
                 walk_sec: if wm > 0 { ((wm as f64) / 1.2).round() as i32 } else { 0 },
                 cross_mode_pen: 0.0,
+                is_motorized: false,
             });
         }
         out
@@ -765,6 +869,7 @@ impl TransitRouter {
             walk_m: 0,
             walk_sec: 0,
             cross_mode_pen: 0.0,
+            is_motorized: false,
         }];
         let mut cands = Vec::new();
         for s in &self.stop_list {
@@ -802,6 +907,7 @@ impl TransitRouter {
                 walk_m: wm,
                 walk_sec: ((wm as f64) / 1.2).round() as i32,
                 cross_mode_pen: pen,
+                is_motorized: false,
             });
         }
         out
@@ -828,6 +934,7 @@ impl TransitRouter {
                     walk_m: wm,
                     walk_sec: if wm > 0 { ((wm as f64) / 1.2).round() as i32 } else { 0 },
                     cross_mode_pen: 0.0,
+                    is_motorized: false,
                 },
             );
         }
@@ -1016,14 +1123,18 @@ impl TransitRouter {
         let mut round_cost: Vec<HashMap<String, f64>> = vec![HashMap::new(); max_legs + 1];
         let mut round_parent: Vec<HashMap<String, Parent>> = vec![HashMap::new(); max_legs + 1];
 
-        // Pedestrian walk reluctance (2.4x): prefer boarding a closer stop over walking further
-        // down the road just to "race the bus" to the next stop (e.g. Shelter PIK 2 vs Mega Kuningan PIK 2).
-        let walk_rank_cost = |walk_m: i32, walk_sec: i32| -> f64 {
-            (walk_sec as f64) * 2.4 + ((walk_m - 600).max(0) as f64) * 2.0
+        // Pedestrian walk reluctance (2.4x) for walking legs, vs true travel time (1.15x) for motorized
+        // ride/drive access legs (e.g. AMARI night fallback) so Pluit (Corridor 9) beats slower stops cleanly.
+        let walk_rank_cost = |walk_m: i32, walk_sec: i32, is_motorized: bool| -> f64 {
+            if is_motorized {
+                (walk_sec as f64) * 1.15
+            } else {
+                (walk_sec as f64) * 2.4 + ((walk_m - 600).max(0) as f64) * 2.0
+            }
         };
 
         for (sid, seed) in orig_seeds {
-            let walk_cost = walk_rank_cost(seed.walk_m, seed.walk_sec);
+            let walk_cost = walk_rank_cost(seed.walk_m, seed.walk_sec, seed.is_motorized);
             round_cost[0].insert(sid.clone(), walk_cost + seed.cross_mode_pen);
             round_parent[0].insert(
                 sid.clone(),
@@ -1186,7 +1297,7 @@ impl TransitRouter {
 
             for sid in &improved {
                 if let Some(ds) = dest_seeds.get(sid) {
-                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec);
+                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec, ds.is_motorized);
                     dest_cands.push((cur_cost[sid] + walk_c + ds.cross_mode_pen, r, sid.clone()));
                 }
             }
@@ -1217,7 +1328,7 @@ impl TransitRouter {
                                 );
                                 next_marked.insert(to_sid.clone());
                                 if let Some(ds) = dest_seeds.get(to_sid) {
-                                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec);
+                                    let walk_c = walk_rank_cost(ds.walk_m, ds.walk_sec, ds.is_motorized);
                                     dest_cands.push((wc + walk_c + ds.cross_mode_pen, r, to_sid.clone()));
                                 }
                             }
@@ -1545,6 +1656,8 @@ impl TransitRouter {
                 walk_min: ((start_ws as f64) / 60.0).round().max(1.0) as i32,
                 from_coord: orig_coord,
                 to_coord: [start_st.lon, start_st.lat],
+                access_mode: String::new(),
+                polyline: Vec::new(),
             })
         } else {
             None
@@ -1563,6 +1676,8 @@ impl TransitRouter {
                 walk_min: ((final_ws as f64) / 60.0).round().max(1.0) as i32,
                 from_coord: [final_st.lon, final_st.lat],
                 to_coord: dest_coord,
+                access_mode: String::new(),
+                polyline: Vec::new(),
             })
         } else {
             None
@@ -1815,10 +1930,17 @@ impl TransitRouter {
 
         // Late-night / after-hours AMARI closest-stop fallback:
         // When daytime routes (e.g. T31 / 1A ending at 22:00) are inactive, route via the closest
-        // stops served by active 24h AMARI night buses (Corridors 1–14) / active night transit!
+        // stops served by active 24h AMARI night buses (Corridors 1–14) / active night transit,
+        // ranked by REAL offline street-routed travel time & distance (not straight-line across airports/rivers!).
+        let coord_key = |c: [f64; 2]| -> (i64, i64) {
+            ((c[0] * 100_000.0).round() as i64, (c[1] * 100_000.0).round() as i64)
+        };
         let mut amari_used_orig = false;
         let mut amari_used_dest = false;
         let mut amari_single_stop_note: Option<String> = None;
+        let mut orig_street_cache: HashMap<(i64, i64), (AccessProfile, StreetRouteResult)> = HashMap::new();
+        let mut dest_street_cache: HashMap<(i64, i64), (AccessProfile, StreetRouteResult)> = HashMap::new();
+
         if all_cands.is_empty() && !active_trips.is_empty() {
             let mut active_stop_ids: HashSet<&str> = HashSet::new();
             let mut amari_brt_stop_ids: HashSet<&str> = HashSet::new();
@@ -1838,7 +1960,12 @@ impl TransitRouter {
                 }
             }
 
-            let nearest_active_seeds = |lat: f64, lon: f64, prefer_brt_only: bool| -> HashMap<String, SeedStop> {
+            let nearest_active_seeds = |lat: f64,
+                                        lon: f64,
+                                        prefer_brt_only: bool,
+                                        reverse_poly: bool,
+                                        cache: &mut HashMap<(i64, i64), (AccessProfile, StreetRouteResult)>|
+             -> HashMap<String, SeedStop> {
                 let pool = if prefer_brt_only && !amari_brt_stop_ids.is_empty() {
                     &amari_brt_stop_ids
                 } else {
@@ -1852,13 +1979,96 @@ impl TransitRouter {
                     .filter(|(d, _)| *d <= 30_000.0)
                     .collect();
                 dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // Keep top 24 straight-line candidates so stops like Pluit (#7 straight-line from PIK 2,
+                // but shortest & fastest by real road!) are always evaluated alongside Corridor 3 stops.
+                let cand_stops: Vec<(f64, &Stop)> = dists.into_iter().take(24).collect();
                 let mut out = HashMap::new();
-                for (d, s) in dists.into_iter().take(6) {
+
+                if let (Some(sr), Some(&(min_d, _))) = (&self.street_router, cand_stops.first()) {
+                    let eff_profile = opts.access_profile.resolve_for_distance(min_d);
+                    let targets: Vec<[f64; 2]> = cand_stops.iter().map(|(_, s)| [s.lon, s.lat]).collect();
+                    let mut routed = sr.route_many([lon, lat], &targets, eff_profile);
+                    if !routed.is_empty() {
+                        routed.sort_by(|a, b| {
+                            a.1.duration_sec
+                                .cmp(&b.1.duration_sec)
+                                .then_with(|| a.1.distance_m.cmp(&b.1.distance_m))
+                        });
+                        let min_dur = routed[0].1.duration_sec;
+                        let min_dist = routed[0].1.distance_m;
+                        let (max_extra_dist, max_extra_dur) = match eff_profile {
+                            AccessProfile::DriveToll => (3500, 420),
+                            _ => (1800, 360),
+                        };
+                        // Keep the closest reachable AMARI stop per active corridor within the local
+                        // access radius so the router compares genuinely closest AMARI hubs (e.g. Pluit
+                        // Corridors 9/12 vs Rawa Buaya Corridor 3) without sending the user 4+ km deeper
+                        // into the city past closer AMARI hubs!
+                        let mut seen_routes: HashSet<String> = HashSet::new();
+                        for (idx, mut res) in routed {
+                            let s = cand_stops[idx].1;
+                            let within_window = res.distance_m <= min_dist + max_extra_dist
+                                && res.duration_sec <= min_dur + max_extra_dur;
+                            if !within_window && out.len() >= 2 {
+                                continue;
+                            }
+                            let stop_routes: Vec<String> = self
+                                .stop_trips
+                                .get(&s.stop_id)
+                                .map(|tids| {
+                                    tids.iter()
+                                        .filter(|tid| active_trips.contains_key(*tid))
+                                        .filter_map(|tid| self.trips.get(tid))
+                                        .filter_map(|t| self.routes.get(&t.route_id))
+                                        .map(|r| r.short_name.clone())
+                                        .collect::<HashSet<_>>()
+                                        .into_iter()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let adds_new_corridor =
+                                stop_routes.iter().any(|r| !seen_routes.contains(r));
+                            if !adds_new_corridor && out.len() >= 3 {
+                                continue;
+                            }
+                            for r in stop_routes {
+                                seen_routes.insert(r);
+                            }
+                            if reverse_poly {
+                                res.polyline.reverse();
+                            }
+                            out.insert(
+                                s.stop_id.clone(),
+                                SeedStop {
+                                    stop_id: s.stop_id.clone(),
+                                    walk_m: res.distance_m,
+                                    walk_sec: res.duration_sec.max(30),
+                                    is_brt: s.is_brt,
+                                    cross_mode_pen: 0.0,
+                                    // Long AMARI access legs are ranked by real street duration (1.15x),
+                                    // never distorted by short-walk (+2.0 s/m) pedestrian reluctance.
+                                    is_motorized: eff_profile != AccessProfile::Walk || res.distance_m > 2500,
+                                },
+                            );
+                            cache.insert(coord_key([s.lon, s.lat]), (eff_profile, res));
+                            if out.len() >= 10 {
+                                break;
+                            }
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+
+                // Fallback if no street router or outside PMTiles coverage
+                for (d, s) in cand_stops.into_iter().take(16) {
+                    let eff_p = opts.access_profile.resolve_for_distance(d);
                     let wm = (d * 1.25).round() as i32;
-                    let ws = if wm > 1200 {
-                        ((wm as f64) / 6.9).round().max(60.0) as i32 // ojek/motor ~25 km/h
-                    } else {
-                        ((wm as f64) / 1.33).round().max(1.0) as i32
+                    let ws = match eff_p {
+                        AccessProfile::DriveToll => ((wm as f64) / 11.5).round().max(60.0) as i32,
+                        AccessProfile::RideNoToll => ((wm as f64) / 7.5).round().max(60.0) as i32,
+                        AccessProfile::Walk | AccessProfile::Auto => ((wm as f64) / 1.25).round().max(1.0) as i32,
                     };
                     out.insert(
                         s.stop_id.clone(),
@@ -1868,6 +2078,7 @@ impl TransitRouter {
                             walk_sec: ws,
                             is_brt: s.is_brt,
                             cross_mode_pen: 0.0,
+                            is_motorized: eff_p != AccessProfile::Walk,
                         },
                     );
                 }
@@ -1881,13 +2092,13 @@ impl TransitRouter {
                 orig_seeds.clone()
             } else {
                 amari_used_orig = true;
-                nearest_active_seeds(orig_coord[1], orig_coord[0], true)
+                nearest_active_seeds(orig_coord[1], orig_coord[0], true, false, &mut orig_street_cache)
             };
             let amari_dest = if dest_has_active {
                 dest_seeds.clone()
             } else {
                 amari_used_dest = true;
-                nearest_active_seeds(dest_coord[1], dest_coord[0], true)
+                nearest_active_seeds(dest_coord[1], dest_coord[0], true, true, &mut dest_street_cache)
             };
 
             if !amari_orig.is_empty() && !amari_dest.is_empty() {
@@ -1923,8 +2134,8 @@ impl TransitRouter {
             // If still empty (e.g. both ends had an active non-AMARI stop or mapped to the same AMARI stop),
             // retry with both ends expanded to nearest active stops, and otherwise report the closest AMARI stop.
             if all_cands.is_empty() {
-                let both_o = nearest_active_seeds(orig_coord[1], orig_coord[0], false);
-                let both_d = nearest_active_seeds(dest_coord[1], dest_coord[0], false);
+                let both_o = nearest_active_seeds(orig_coord[1], orig_coord[0], false, false, &mut orig_street_cache);
+                let both_d = nearest_active_seeds(dest_coord[1], dest_coord[0], false, true, &mut dest_street_cache);
                 if !both_o.is_empty() && !both_d.is_empty() {
                     amari_used_orig = !orig_has_active || both_o.keys().all(|k| !orig_seeds.contains_key(k));
                     amari_used_dest = !dest_has_active || both_d.keys().all(|k| !dest_seeds.contains_key(k));
@@ -1986,11 +2197,19 @@ impl TransitRouter {
             }
             let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
             let extra_fare_units = ((j.est_fare_idr - 3500).max(0) as f64) / 3500.0;
-            // Apply consistent pedestrian walk reluctance in outer ranking too so a closer stop
-            // (e.g. Shelter PIK 2 at 397 m) beats walking further to the next stop (Mega Kuningan PIK 2 at 525 m).
-            let walk_pen_min = (j.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0)
-                + j.walk_end.as_ref().map(|w| w.walk_m).unwrap_or(0)) as f64
-                * 0.018;
+            // Apply walk reluctance for walking legs (0.018 min/m so Shelter PIK 2 at 397 m beats
+            // Mega Kuningan at 525 m), and a lighter distance preference (0.002 min/m) for motorized
+            // ride/drive access legs whose real road travel time is already inside `est_total_min`.
+            let access_pen = |w: &WalkSegment| -> f64 {
+                let eff_p = opts.access_profile.resolve_for_distance(w.walk_m as f64);
+                if eff_p == AccessProfile::Walk && w.walk_m <= 2500 {
+                    w.walk_m as f64 * 0.018
+                } else {
+                    w.walk_m as f64 * 0.002
+                }
+            };
+            let walk_pen_min = j.walk_start.as_ref().map(access_pen).unwrap_or(0.0)
+                + j.walk_end.as_ref().map(access_pen).unwrap_or(0.0);
             // When `prefer_seat` is active, strongly reward transferring onto long trunk legs closer to their origin terminus
             // (#1 terminus = 0, #2 CSW/ASEAN = +6m, #3+ = +6m + 22m per extra downstream stop).
             let seat_pen_min: f64 = if opts.prefer_seat {
@@ -2059,13 +2278,55 @@ impl TransitRouter {
         for (i, o) in chosen.iter_mut().enumerate() {
             o.option = i + 1;
             self.populate_parallel_alt_routes(o, &active_trips);
-            if amari_used_orig {
-                if let Some(ws) = &mut o.walk_start {
+            if let Some(ws) = &mut o.walk_start {
+                let straight_m = haversine_m(ws.from_coord[1], ws.from_coord[0], ws.to_coord[1], ws.to_coord[0]);
+                let eff_p = opts.access_profile.resolve_for_distance(straight_m);
+                ws.access_mode = eff_p.as_str().to_string();
+                let cached = orig_street_cache.get(&coord_key(ws.to_coord)).cloned().or_else(|| {
+                    if straight_m > 35.0 {
+                        self.street_router
+                            .as_ref()
+                            .and_then(|sr| sr.route_access(ws.from_coord, ws.to_coord, eff_p))
+                            .map(|r| (eff_p, r))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((p, sr_res)) = cached {
+                    let old_min = ws.walk_min;
+                    ws.access_mode = p.as_str().to_string();
+                    ws.walk_m = sr_res.distance_m;
+                    ws.walk_min = ((sr_res.duration_sec as f64) / 60.0).round().max(1.0) as i32;
+                    ws.polyline = sr_res.polyline;
+                    o.est_total_min = (o.est_total_min + ws.walk_min - old_min).max(1);
+                }
+                if amari_used_orig {
                     ws.label = "Nearest AMARI stop".to_string();
                 }
             }
-            if amari_used_dest {
-                if let Some(we) = &mut o.walk_end {
+            if let Some(we) = &mut o.walk_end {
+                let straight_m = haversine_m(we.from_coord[1], we.from_coord[0], we.to_coord[1], we.to_coord[0]);
+                let eff_p = opts.access_profile.resolve_for_distance(straight_m);
+                we.access_mode = eff_p.as_str().to_string();
+                let cached = dest_street_cache.get(&coord_key(we.from_coord)).cloned().or_else(|| {
+                    if straight_m > 35.0 {
+                        self.street_router
+                            .as_ref()
+                            .and_then(|sr| sr.route_access(we.from_coord, we.to_coord, eff_p))
+                            .map(|r| (eff_p, r))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((p, sr_res)) = cached {
+                    let old_min = we.walk_min;
+                    we.access_mode = p.as_str().to_string();
+                    we.walk_m = sr_res.distance_m;
+                    we.walk_min = ((sr_res.duration_sec as f64) / 60.0).round().max(1.0) as i32;
+                    we.polyline = sr_res.polyline;
+                    o.est_total_min = (o.est_total_min + we.walk_min - old_min).max(1);
+                }
+                if amari_used_dest {
                     we.label = "Nearest AMARI stop".to_string();
                 }
             }
@@ -2073,26 +2334,32 @@ impl TransitRouter {
 
         let fallback_warning = if !chosen.is_empty() && (amari_used_orig || amari_used_dest) {
             let opt0 = &chosen[0];
-            let fmt_dist = |m: i32| {
-                if m >= 1000 { format!("{:.1} km", m as f64 / 1000.0) } else { format!("{m} m") }
+            let fmt_leg = |w: &WalkSegment| {
+                let d = if w.walk_m >= 1000 { format!("{:.1} km", w.walk_m as f64 / 1000.0) } else { format!("{} m", w.walk_m) };
+                let p = AccessProfile::from_str_lossy(&w.access_mode);
+                if p == AccessProfile::Auto {
+                    d
+                } else {
+                    format!("{d} · {}", p.short_label())
+                }
             };
             match (amari_used_orig, amari_used_dest) {
                 (true, true) => {
                     let s1 = opt0.legs.first().map(|l| l.board_stop.as_str()).unwrap_or("AMARI");
-                    let d1 = opt0.walk_start.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
+                    let d1 = opt0.walk_start.as_ref().map(fmt_leg).unwrap_or_default();
                     let s2 = opt0.legs.last().map(|l| l.alight_stop.as_str()).unwrap_or("AMARI");
-                    let d2 = opt0.walk_end.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
-                    Some(format!("AMARI ({query_hhmm}): closest stops {s1} ({d1}) → {s2} ({d2})."))
+                    let d2 = opt0.walk_end.as_ref().map(fmt_leg).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): {s1} ({d1}) → {s2} ({d2})."))
                 }
                 (true, false) => {
                     let s1 = opt0.legs.first().map(|l| l.board_stop.as_str()).unwrap_or("AMARI");
-                    let d1 = opt0.walk_start.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
-                    Some(format!("AMARI ({query_hhmm}): closest active AMARI stop from {orig_name} is {s1} ({d1})."))
+                    let d1 = opt0.walk_start.as_ref().map(fmt_leg).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): best stop from {orig_name} is {s1} ({d1})."))
                 }
                 (false, true) => {
                     let s2 = opt0.legs.last().map(|l| l.alight_stop.as_str()).unwrap_or("AMARI");
-                    let d2 = opt0.walk_end.as_ref().map(|w| fmt_dist(w.walk_m)).unwrap_or_default();
-                    Some(format!("AMARI ({query_hhmm}): closest active AMARI stop to {dest_name} is {s2} ({d2})."))
+                    let d2 = opt0.walk_end.as_ref().map(fmt_leg).unwrap_or_default();
+                    Some(format!("AMARI ({query_hhmm}): best stop to {dest_name} is {s2} ({d2})."))
                 }
                 (false, false) => None,
             }
