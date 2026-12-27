@@ -1800,4 +1800,35 @@ mod tests {
         let p_seat = a.build_qwen35_tool_prompt("biar dapet duduk");
         assert!(p_seat.contains("Prior route: origin=\"Tanjung Duren\", destination=\"PIK 2\"."), "seat follow-up missing prior:\n{p_seat}");
     }
+
+    #[test]
+    #[ignore]
+    fn probe_pasir_putih_and_ratu_plaza_llm() {
+        let db = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        let gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v4-compact-Q4_K_M.gguf");
+        let router = TransitRouter::open(&db).expect("load db");
+        let mut a = LocalAssistant::with_model(Some(gguf), None);
+        assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
+
+        let cases = [
+            "Mau ke pasir putih pik 2",
+            "Mau ke pantai pasir putih pik 2",
+            "Mau ke ratu plaza senayan",
+            "Mau ke ratu plaza",
+            "Mau ke aloha pik 2",
+            "Mau ke menara syariah pik 2",
+            "dari pik 2 ke ratu plaza senayan",
+        ];
+        for q in cases {
+            a.reset_conversation();
+            a.gps_origin = Some("@gps:-6.1080,106.7394|Buddha Tzu Chi".to_string());
+            let ext = a.extract_via_embedded_llm(q);
+            let turn = a.ask(&router, q);
+            let resolved_d = turn.route.as_ref().map(|r| format!("{} -> {} ({})", r.origin, r.destination, r.status)).unwrap_or_else(|| turn.reply.clone());
+            println!("QUERY: {q}");
+            println!("  LLM_RAW: {:?}", ext.as_ref().map(|x| (&x.0, &x.1, &x.2)));
+            println!("  RULE:    {:?}", a.extract_pair(q));
+            println!("  ROUTE:   {resolved_d}");
+        }
+    }
 }

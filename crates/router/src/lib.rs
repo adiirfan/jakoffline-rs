@@ -506,6 +506,272 @@ pub struct TransitRouter {
     pub pois: Vec<Poi>,
     pub built_at: String,
     pub street_router: Option<Arc<dyn StreetAccessRouter>>,
+    token_idf: HashMap<String, f64>,
+    default_idf: f64,
+}
+
+fn is_generic_place_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "plaza"
+            | "mall"
+            | "mal"
+            | "tower"
+            | "gedung"
+            | "menara"
+            | "taman"
+            | "pasar"
+            | "jalan"
+            | "jln"
+            | "jl"
+            | "simpang"
+            | "jembatan"
+            | "pintu"
+            | "masuk"
+            | "rusun"
+            | "ruko"
+            | "komplek"
+            | "apartemen"
+            | "hotel"
+            | "rs"
+            | "rumah"
+            | "sakit"
+            | "universitas"
+            | "kampus"
+            | "masjid"
+            | "gereja"
+            | "kantor"
+            | "bank"
+            | "kota"
+            | "baru"
+            | "indah"
+            | "raya"
+            | "selatan"
+            | "utara"
+            | "barat"
+            | "timur"
+            | "pusat"
+            | "tengah"
+            | "sbr"
+            | "seberang"
+            | "arah"
+            | "st"
+            | "halte"
+            | "stasiun"
+            | "terminal"
+            | "shelter"
+            | "jalur"
+            | "jakarta"
+            | "1"
+            | "2"
+            | "3"
+            | "4"
+            | "5"
+            | "6"
+            | "7"
+            | "8"
+            | "9"
+    )
+}
+
+fn supplemental_jakarta_pois() -> Vec<Poi> {
+    let raw: &[(&str, &[&str], &str, f64, f64, Option<&str>)] = &[
+        (
+            "Ratu Plaza",
+            &["ratu plaza senayan", "ratu plaza sudirman", "mal ratu plaza", "mall ratu plaza"],
+            "mall",
+            -6.2273,
+            106.8012,
+            None,
+        ),
+        (
+            "Pantai Pasir Putih PIK 2",
+            &["pasir putih pik 2", "pasir putih", "pantai pasir putih", "white sand beach pik 2"],
+            "landmark",
+            -6.0805,
+            106.7198,
+            None,
+        ),
+        (
+            "Aloha PIK 2",
+            &["aloha", "aloha pasir putih", "aloha beach pik 2"],
+            "landmark",
+            -6.07072,
+            106.71342,
+            Some("Aloha"),
+        ),
+        (
+            "Land's End PIK 2",
+            &["lands end", "lands end pik 2", "land end pik 2"],
+            "landmark",
+            -6.07502,
+            106.71597,
+            Some("Pantai Pasir Putih 1"),
+        ),
+        (
+            "Orange Groves PIK 2",
+            &["orange groves", "orange grove pik 2", "orange groves pik2"],
+            "landmark",
+            -6.06794,
+            106.70538,
+            Some("Menara Syariah"),
+        ),
+        (
+            "Indonesia Design District PIK 2",
+            &["idd", "idd pik 2", "indonesia design district"],
+            "mall",
+            -6.06545,
+            106.69240,
+            Some("San Antonio"),
+        ),
+        (
+            "Tokyo Riverside PIK 2",
+            &["tokyo riverside", "tokyo riverside pik 2", "apartemen tokyo riverside"],
+            "landmark",
+            -6.04197,
+            106.69333,
+            Some("Tokyo Riverside Selatan"),
+        ),
+        (
+            "Pantjoran PIK",
+            &["pantjoran", "pantjoran pantai indah kapuk", "golf island pik"],
+            "landmark",
+            -6.09364,
+            106.75068,
+            Some("Pantai Maju"),
+        ),
+        (
+            "By The Sea PIK",
+            &["by the sea", "by the sea golf island"],
+            "mall",
+            -6.09364,
+            106.75068,
+            Some("Pantai Maju"),
+        ),
+        (
+            "Cove at Batavia PIK",
+            &["cove batavia", "cove at batavia", "batavia pik"],
+            "landmark",
+            -6.0908,
+            106.7438,
+            None,
+        ),
+        (
+            "Senayan Park",
+            &["spark", "senayan park mall", "spark senayan"],
+            "mall",
+            -6.2121,
+            106.8037,
+            None,
+        ),
+        (
+            "Ashta District 8",
+            &["ashta", "district 8", "ashta scbd", "ashta senopati"],
+            "mall",
+            -6.2286,
+            106.8077,
+            None,
+        ),
+        (
+            "One Satrio",
+            &["one satrio kuningan", "one satrio mega kuningan"],
+            "mall",
+            -6.2248,
+            106.8249,
+            None,
+        ),
+        (
+            "Chillax Sudirman",
+            &["chillax", "chillax jakarta"],
+            "landmark",
+            -6.2127,
+            106.8213,
+            None,
+        ),
+        (
+            "M Bloc Space",
+            &["m bloc", "mbloc", "m bloc blok m"],
+            "landmark",
+            -6.2423,
+            106.7985,
+            None,
+        ),
+        (
+            "Pos Bloc Jakarta",
+            &["pos bloc", "pos bloc pasar baru"],
+            "landmark",
+            -6.1669,
+            106.8350,
+            None,
+        ),
+        (
+            "Hublife",
+            &["hublife taman anggrek", "hublife jakarta"],
+            "mall",
+            -6.1780,
+            106.7924,
+            None,
+        ),
+        (
+            "AEON Mall Jakarta Garden City",
+            &["aeon jgc", "aeon cakung", "jakarta garden city"],
+            "mall",
+            -6.1726,
+            106.9536,
+            None,
+        ),
+        (
+            "AEON Mall Tanjung Barat",
+            &["aeon tanjung barat", "aeon tb"],
+            "mall",
+            -6.3064,
+            106.8403,
+            None,
+        ),
+        (
+            "AEON Mall BSD",
+            &["aeon bsd", "aeon bsd city"],
+            "mall",
+            -6.3046,
+            106.6438,
+            None,
+        ),
+        (
+            "Summarecon Mall Serpong",
+            &["sms", "sms serpong", "summarecon serpong"],
+            "mall",
+            -6.2408,
+            106.6285,
+            None,
+        ),
+        (
+            "Summarecon Mall Bekasi",
+            &["smb", "smb bekasi", "summarecon bekasi"],
+            "mall",
+            -6.2261,
+            107.0010,
+            None,
+        ),
+        (
+            "Pakuwon Mall Bekasi",
+            &["pakuwon bekasi", "pakuwon mall"],
+            "mall",
+            -6.2564,
+            106.9904,
+            None,
+        ),
+    ];
+    raw.iter()
+        .map(|&(name, aliases, cat, lat, lon, tsn)| Poi {
+            name: name.to_string(),
+            norm: normalize_text(name),
+            aliases: aliases.iter().map(|a| normalize_text(a)).collect(),
+            category: cat.to_string(),
+            lat,
+            lon,
+            target_stop_name: tsn.map(|s| s.to_string()),
+        })
+        .collect()
 }
 
 impl TransitRouter {
@@ -696,6 +962,47 @@ impl TransitRouter {
             }
         }
 
+        // Merge supplemental Jakarta POIs (e.g. Ratu Plaza, Pantai Pasir Putih PIK 2, Aloha PIK 2, SPARK, Ashta)
+        // so users get accurate resolution immediately even on older bundled/OTA DB snapshots.
+        {
+            let existing: HashSet<String> = pois.iter().map(|p| p.norm.clone()).collect();
+            for sp in supplemental_jakarta_pois() {
+                if !existing.contains(&sp.norm) {
+                    pois.push(sp);
+                }
+            }
+        }
+
+        // Precompute corpus IDF token weights across all stops & POIs (< 2 ms) so specific place names
+        // ("pasir", "putih", "aloha", "ratu", "syariah") naturally outweigh generic words & area suffixes
+        // ("plaza", "mall", "pik", "2", "jakarta", "selatan").
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut n_docs = 0usize;
+        let mut add_doc = |text: &str| {
+            n_docs += 1;
+            let mut seen: HashSet<&str> = HashSet::new();
+            for tok in text.split_whitespace() {
+                if seen.insert(tok) {
+                    *df.entry(tok.to_string()).or_insert(0) += 1;
+                }
+            }
+        };
+        for s in &stop_list {
+            add_doc(&s.norm);
+        }
+        for p in &pois {
+            add_doc(&p.norm);
+            for a in &p.aliases {
+                add_doc(a);
+            }
+        }
+        let n_f = (n_docs as f64) + 1.0;
+        let default_idf = n_f.ln() + 1.0;
+        let token_idf: HashMap<String, f64> = df
+            .into_iter()
+            .map(|(k, c)| (k, (n_f / (c as f64 + 1.0)).ln() + 1.0))
+            .collect();
+
         let built_at: String = conn
             .query_row("SELECT value FROM meta WHERE key = 'built_at'", [], |row| row.get(0))
             .unwrap_or_default();
@@ -716,6 +1023,8 @@ impl TransitRouter {
             pois,
             built_at,
             street_router: None,
+            token_idf,
+            default_idf,
         })
     }
 
@@ -757,7 +1066,16 @@ impl TransitRouter {
         out
     }
 
-    fn score_match(q: &str, q_stripped: &str, cand: &str) -> f64 {
+    fn eff_token_weight(&self, tok: &str) -> f64 {
+        let base = self.token_idf.get(tok).copied().unwrap_or(self.default_idf);
+        if is_generic_place_token(tok) {
+            base * 0.35
+        } else {
+            base
+        }
+    }
+
+    fn score_match(&self, q: &str, q_stripped: &str, cand: &str) -> f64 {
         if q.is_empty() || cand.is_empty() {
             return 0.0;
         }
@@ -769,20 +1087,107 @@ impl TransitRouter {
         if qu.len() >= 4 && collapse_spaces(qu) == collapse_spaces(cand) {
             return 0.99;
         }
-        if cand.split_whitespace().any(|w| w == qu) || cand.contains(&format!(" {qu} ")) || cand.starts_with(&format!("{qu} ")) || cand.ends_with(&format!(" {qu}")) {
-            return (0.72 + 0.17 * (qu.len() as f64 / cand.len().max(1) as f64)).min(0.89);
+        if cand.split_whitespace().any(|w| w == qu)
+            || cand.contains(&format!(" {qu} "))
+            || cand.starts_with(&format!("{qu} "))
+            || cand.ends_with(&format!(" {qu}"))
+        {
+            if is_generic_place_token(qu) {
+                return 0.0;
+            }
+            return (0.74 + 0.17 * (qu.len() as f64 / cand.len().max(1) as f64)).min(0.91);
         }
-        if qu.len() >= 4 && cand.contains(qu) {
+        if qu.len() >= 4 && !is_generic_place_token(qu) && cand.contains(qu) {
             return 0.66 + 0.14 * (qu.len() as f64 / cand.len().max(1) as f64);
         }
-        let qt: HashSet<&str> = qu.split_whitespace().collect();
-        let ct: HashSet<&str> = cand.split_whitespace().collect();
-        let inter = qt.intersection(&ct).count();
-        if inter > 0 {
-            let union = qt.union(&ct).count().max(1);
-            let tok_sc = 0.50 + 0.42 * (inter as f64 / union as f64);
-            if tok_sc >= 0.65 {
-                return tok_sc;
+
+        // IDF + head-position weighted token matching:
+        // Prevents trailing district/area qualifiers ("pik 2", "senayan") or generic words ("plaza", "mall")
+        // from hijacking specific venue/stop queries like "pasir putih pik 2" -> Pantai Pasir Putih,
+        // "aloha pik 2" -> Aloha, or "ratu plaza" -> NEVER Plaza St. Manggarai!
+        let q_toks: Vec<&str> = qu.split_whitespace().collect();
+        let c_toks: Vec<&str> = cand.split_whitespace().collect();
+        let c_set: HashSet<&str> = c_toks.iter().copied().collect();
+
+        let mut matched_q_indices: Vec<usize> = Vec::new();
+        let mut has_specific_match = false;
+        for (qi, &qt) in q_toks.iter().enumerate() {
+            if c_set.contains(qt) {
+                matched_q_indices.push(qi);
+                if !is_generic_place_token(qt) {
+                    has_specific_match = true;
+                }
+            }
+        }
+
+        if !matched_q_indices.is_empty() && has_specific_match {
+            let q_len_denom = q_toks.len().saturating_sub(1).max(1) as f64;
+            let pos_w = |idx: usize| -> f64 { 1.18 - 0.18 * (idx as f64 / q_len_denom) };
+
+            let mut q_total_w = 0.0f64;
+            let mut matched_q_w = 0.0f64;
+            let mut matched_c_w = 0.0f64;
+            let mut seen_matched: HashSet<&str> = HashSet::new();
+            for (qi, &qt) in q_toks.iter().enumerate() {
+                let w = self.eff_token_weight(qt);
+                let pw = w * pos_w(qi);
+                q_total_w += pw;
+                if c_set.contains(qt) {
+                    matched_q_w += pw;
+                    if seen_matched.insert(qt) {
+                        matched_c_w += w;
+                    }
+                }
+            }
+            let mut c_total_w = 0.0f64;
+            let mut seen_c: HashSet<&str> = HashSet::new();
+            for &ct in &c_toks {
+                if seen_c.insert(ct) {
+                    c_total_w += self.eff_token_weight(ct);
+                }
+            }
+
+            let q_cov = matched_q_w / q_total_w.max(1e-6);
+            let w_jaccard = matched_c_w / (q_total_w.min(q_total_w) + c_total_w - matched_c_w).max(1e-6);
+
+            // Bonus when 2+ matched tokens appear contiguously in order in both query & candidate
+            // (e.g. "pasir putih" in "pasir putih pik 2" vs "pantai pasir putih")
+            let mut contig_bonus = 0.0f64;
+            if matched_q_indices.len() >= 2 {
+                'outer: for i in 0..q_toks.len().saturating_sub(1) {
+                    let a = q_toks[i];
+                    let b = q_toks[i + 1];
+                    if is_generic_place_token(a) && is_generic_place_token(b) {
+                        continue;
+                    }
+                    for j in 0..c_toks.len().saturating_sub(1) {
+                        if c_toks[j] == a && c_toks[j + 1] == b {
+                            contig_bonus = 0.06;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+
+            // Head-specificity bonus/penalty: in "<venue> <area>" (3+ tokens), matching the leading
+            // specific token ("pasir", "aloha", "menara"/"syariah", "san", "tokyo") strongly beats
+            // matching only the trailing area qualifier ("pik 2").
+            let first_specific_qi = q_toks.iter().position(|t| !is_generic_place_token(t));
+            let head_adj = if let Some(hqi) = first_specific_qi {
+                if c_set.contains(q_toks[hqi]) {
+                    if q_toks.len() >= 3 { 0.07 } else { 0.03 }
+                } else if q_toks.len() >= 3 {
+                    -0.09
+                } else {
+                    -0.04
+                }
+            } else {
+                0.0
+            };
+
+            let raw_sc = (0.48 + 0.44 * (0.62 * w_jaccard + 0.38 * q_cov) + contig_bonus + head_adj).min(0.94);
+            if raw_sc >= 0.56 {
+                return raw_sc;
             }
         }
 
@@ -801,9 +1206,12 @@ impl TransitRouter {
                 }
             }
             // Single-word typo against multi-word candidate token (e.g. "gondangda" vs "stasiun gondangdia")
-            if !qu.contains(' ') {
+            if !qu.contains(' ') && !is_generic_place_token(qu) {
                 let mut best_sim = 0.0f64;
                 for w in cand.split_whitespace() {
+                    if is_generic_place_token(w) {
+                        continue;
+                    }
                     let wlen = w.chars().count();
                     if wlen < 4 || qlen.abs_diff(wlen) > max_d {
                         continue;
@@ -819,9 +1227,6 @@ impl TransitRouter {
                 if best_sim >= 0.75 {
                     return 0.55 + 0.24 * best_sim;
                 }
-            } else if inter > 0 {
-                let union = qt.union(&ct).count().max(1);
-                return 0.50 + 0.42 * (inter as f64 / union as f64);
             }
         }
         0.0
@@ -977,9 +1382,9 @@ impl TransitRouter {
 
         let mut best_poi: Option<(f64, &Poi)> = None;
         for p in &self.pois {
-            let mut sc = Self::score_match(&q, &q_stripped, &p.norm);
+            let mut sc = self.score_match(&q, &q_stripped, &p.norm);
             for a in &p.aliases {
-                sc = sc.max(Self::score_match(&q, &q_stripped, a));
+                sc = sc.max(self.score_match(&q, &q_stripped, a));
             }
             if sc >= 0.999 {
                 sc = if p.category == "halte_alias" {
@@ -1000,7 +1405,7 @@ impl TransitRouter {
         let mut best_stop: Option<(f64, &Stop)> = None;
         if mode_pref.is_some() || best_poi.map(|(sc, _)| sc < 1.02).unwrap_or(true) {
             for s in &self.stop_list {
-                let mut sc = Self::score_match(&q, &q_stripped, &s.norm);
+                let mut sc = self.score_match(&q, &q_stripped, &s.norm);
                 if sc < 0.55 {
                     continue;
                 }
@@ -2800,5 +3205,70 @@ mod tests {
             );
             assert_eq!(multi.status, "ok");
         }
+    }
+
+    #[test]
+    fn test_specific_venue_beats_area_and_no_generic_plaza_hijack() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let opts = RouteQueryOptions {
+            time_str: Some("18:40".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Buddha Tzu Chi -> pasir putih pik 2 MUST alight at Pantai Pasir Putih (NOT Shelter PIK 2!)
+        let r1 = router.find_route("@gps:-6.1080,106.7394|Buddha Tzu Chi", "pasir putih pik 2", &opts);
+        println!("pasir putih pik 2 => dest={} | opt0={:?}", r1.destination, r1.options.first().map(|o| o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect::<Vec<_>>()));
+        assert_eq!(r1.status, "ok");
+        assert!(r1.destination.to_lowercase().contains("pasir putih"), "got dest={}", r1.destination);
+        let alight1 = &r1.options[0].legs.last().unwrap().alight_stop;
+        assert!(alight1.to_lowercase().contains("pasir putih"), "should alight at Pantai Pasir Putih, got {alight1}");
+
+        // 2. Opposite direction: Shelter PIK 2 -> pasir putih pik 2 alights at Marketing Gallery (110 m across street) or Pantai Pasir Putih 1
+        let r2 = router.find_route("Shelter PIK 2", "pasir putih pik 2", &opts);
+        println!("Shelter PIK 2 -> pasir putih pik 2 => dest={} | opt0={:?}", r2.destination, r2.options.first().map(|o| o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect::<Vec<_>>()));
+        assert_eq!(r2.status, "ok");
+        let alight2 = r2.options[0].legs.last().unwrap().alight_stop.to_lowercase();
+        assert!(
+            alight2.contains("pasir putih") || alight2.contains("marketing gallery"),
+            "should alight right at Pantai Pasir Putih (or opposite stop Marketing Gallery), got {alight2}"
+        );
+
+        // 3. Other "<specific stop> pik 2" queries MUST NOT be hijacked by POI "PIK 2" (Shelter PIK 2)
+        for (q, must_contain) in [
+            ("aloha pik 2", "aloha"),
+            ("menara syariah pik 2", "menara syariah"),
+            ("san antonio pik 2", "san antonio"),
+            ("sedayu watertown pik 2", "sedayu watertown"),
+            ("thamrin cbd pik 2", "thamrin cbd"),
+            ("spring ville pik 2", "spring ville"),
+            ("tokyo riverside pik 2", "tokyo riverside"),
+        ] {
+            let r = router.find_route("Blok M", q, &opts);
+            println!("Blok M -> {q} => dest={}", r.destination);
+            assert_eq!(r.status, "ok", "failed for {q}");
+            assert!(
+                r.destination.to_lowercase().contains(must_contain),
+                "query '{q}' hijacked to '{}' instead of '{must_contain}'",
+                r.destination
+            );
+        }
+
+        // 4. Ratu Plaza & Ratu Plaza Senayan MUST resolve to Ratu Plaza (near Bundaran Senayan, NEVER Manggarai!)
+        for q in ["ratu plaza senayan", "ratu plaza"] {
+            let r = router.find_route("@gps:-6.1080,106.7394|Buddha Tzu Chi", q, &opts);
+            println!("Buddha Tzu Chi -> {q} => dest={} | opt0={:?}", r.destination, r.options.first().map(|o| o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect::<Vec<_>>()));
+            assert_eq!(r.status, "ok");
+            assert_eq!(r.destination, "Ratu Plaza");
+            assert!(!r.options[0].legs.last().unwrap().alight_stop.to_lowercase().contains("manggarai"));
+        }
+
+        // 5. Unknown "<nonsense> plaza" MUST NOT falsely match "Plaza St. Manggarai" on generic word "plaza"!
+        let r_bad = router.find_route("Blok M", "xyzfoobar plaza", &opts);
+        println!("Blok M -> xyzfoobar plaza => status={} dest={}", r_bad.status, r_bad.destination);
+        assert_ne!(r_bad.status, "ok", "generic word 'plaza' should never falsely match '{}'", r_bad.destination);
     }
 }
