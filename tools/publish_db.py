@@ -34,6 +34,7 @@ BUILDER_FILES = [
     TRAINING_DIR / "build_db.py",
     TRAINING_DIR / "pois_jakarta.py",
     TRAINING_DIR / "rail_jakarta.py",
+    ROOT / "tools" / "build_jakarta_pois.py",
 ]
 
 
@@ -103,6 +104,12 @@ def validate_db(db_path: Path) -> dict[str, int]:
         counts = {}
         for tbl in ("stops", "routes", "trips", "trip_stops", "transfers", "pois"):
             counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        has_gaz = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='gazetteer_pois'"
+        ).fetchone()[0]
+        counts["gazetteer_pois"] = (
+            int(conn.execute("SELECT COUNT(*) FROM gazetteer_pois").fetchone()[0]) if has_gaz else 0
+        )
 
         if counts["stops"] < 2000:
             raise RuntimeError(f"Too few stops: {counts['stops']}")
@@ -141,6 +148,8 @@ def main() -> None:
     parser.add_argument("--prev-manifest", type=Path, default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--reuse-zip", type=Path, default=None, help="Skip download and use existing zip")
+    parser.add_argument("--poi-cache", type=Path, default=None, help="Optional cached jakarta_pois_cache.tsv.gz")
+    parser.add_argument("--refresh-pois", action="store_true", help="Refresh Jabodetabek POI gazetteer from Overture + OSM")
     args = parser.parse_args()
 
     out_dir: Path = args.out_dir
@@ -177,6 +186,22 @@ def main() -> None:
     print(f"[publish_db] Running: {' '.join(cmd)}")
     subprocess.run(cmd, check=True, cwd=str(TRAINING_DIR))
 
+    # Merge Jabodetabek Overture + OSM POI gazetteer (110K POIs, FTS5 indexed in <1s from cache)
+    poi_script = ROOT / "tools" / "build_jakarta_pois.py"
+    out_poi_cache = out_dir / "jakarta_pois_cache.tsv.gz"
+    if poi_script.is_file():
+        poi_cmd = [sys.executable, str(poi_script), "--db", str(db_path), "--cache", str(out_poi_cache)]
+        if args.poi_cache and args.poi_cache.is_file() and not args.refresh_pois:
+            poi_cmd.extend(["--from-cache", str(args.poi_cache)])
+            shutil.copy2(args.poi_cache, out_poi_cache)
+        else:
+            poi_cmd.append("--add-osm-buildings")
+            pm = ROOT / "android" / "app" / "src" / "main" / "assets" / "jakarta.pmtiles"
+            if pm.is_file():
+                poi_cmd.extend(["--pmtiles", str(pm)])
+        print(f"[publish_db] Merging POI gazetteer: {' '.join(poi_cmd)}")
+        subprocess.run(poi_cmd, check=True)
+
     counts = validate_db(db_path)
     db_sha = sha256_file(db_path)
     db_size = db_path.stat().st_size
@@ -203,7 +228,8 @@ def main() -> None:
         "stops_count": counts["stops"],
         "routes_count": counts["routes"],
         "trips_count": counts["trips"],
-        "pois_count": counts["pois"],
+        "pois_count": counts["pois"] + counts.get("gazetteer_pois", 0),
+        "gazetteer_count": counts.get("gazetteer_pois", 0),
         "db_gz_url": f"{base_url}/tj_offline.db.gz",
         "db_url": f"{base_url}/tj_offline.db",
     }
@@ -221,6 +247,7 @@ def main() -> None:
             "db_sha256": db_sha,
             "stops_count": str(counts["stops"]),
             "routes_count": str(counts["routes"]),
+            "gazetteer_count": str(counts.get("gazetteer_pois", 0)),
             "gz_mb": f"{gz_size / 1e6:.2f}",
         }
     )

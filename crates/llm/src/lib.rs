@@ -667,10 +667,27 @@ impl LocalAssistant {
             }
             r
         } else {
-            let r = router.find_route(&final_orig, &final_dest, &opts);
+            let mut r = router.find_route(&final_orig, &final_dest, &opts);
+            let mut used_orig = final_orig.clone();
+            let mut used_dest = final_dest.clone();
+            // If an 8K-vocab neural head misspelled a rare place name (e.g. "treasury" -> "treasy"),
+            // rescue cleanly using the verbatim user-typed span from the rule extractor!
+            if r.status == "not_found" {
+                let (ro, rd) = self.extract_pair(trimmed);
+                let try_o = if !ro.is_empty() && !is_placeholder_place(&ro) { ro } else { final_orig.clone() };
+                let try_d = if !rd.is_empty() && !is_placeholder_place(&rd) { rd } else { final_dest.clone() };
+                if try_o != final_orig || try_d != final_dest {
+                    let retry = router.find_route(&try_o, &try_d, &opts);
+                    if retry.status == "ok" {
+                        used_orig = try_o;
+                        used_dest = try_d;
+                        r = retry;
+                    }
+                }
+            }
             if r.status == "ok" {
-                let stored_orig = if final_orig.starts_with("@gps:") { final_orig.clone() } else { r.origin.clone() };
-                let stored_dest = if final_dest.starts_with("@gps:") { final_dest.clone() } else { r.destination.clone() };
+                let stored_orig = if used_orig.starts_with("@gps:") { used_orig } else { r.origin.clone() };
+                let stored_dest = if used_dest.starts_with("@gps:") { used_dest } else { r.destination.clone() };
                 self.base_origin = Some(stored_orig.clone());
                 self.base_destination = Some(stored_dest.clone());
                 self.base_waypoints = None;

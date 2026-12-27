@@ -1235,10 +1235,13 @@ impl JakApp {
         let ota_db = dir.join("tj_offline.db");
         if ota_db != self.db_path && ota_db.is_file() {
             if let Ok(mut r) = TransitRouter::open(&ota_db) {
-                r.set_street_router(Some(self.map_engine.street_router()));
-                self.router = r;
-                self.db_path = ota_db.clone();
-                let _ = self.ai_tx.send(AiReq::ReloadDb(ota_db));
+                // Only prefer previously downloaded OTA DB if it doesn't downgrade a newer bundled POI gazetteer
+                if r.gazetteer_count >= self.router.gazetteer_count {
+                    r.set_street_router(Some(self.map_engine.street_router()));
+                    self.router = r;
+                    self.db_path = ota_db.clone();
+                    let _ = self.ai_tx.send(AiReq::ReloadDb(ota_db));
+                }
             }
         }
         if self.db_prefs.installed_built_at.is_empty() && !self.router.built_at.is_empty() {
@@ -2626,7 +2629,11 @@ impl JakApp {
             } else {
                 self.db_prefs.installed_built_at.replace('T', " ").replace('Z', " UTC")
             };
-            let stats_line = format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours));
+            let stats_line = if self.router.gazetteer_count >= 1000 {
+                format!("{stops_n} stops • {routes_n} routes • {}k POIs", self.router.gazetteer_count / 1000)
+            } else {
+                format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours))
+            };
             let built_line = format!("Built: {built}  •  Checked: {}", format_age(self.db_prefs.last_check_epoch));
             renderer.text(gl, &mut ui_batch, &stats_line, mx + pad_m, my + 52.0 * dp, 11.2 * dp, in_w, pal.text, Weight::Regular);
             renderer.text(gl, &mut ui_batch, &built_line, mx + pad_m, my + 70.0 * dp, 10.0 * dp, in_w, pal.muted, Weight::Regular);
@@ -3744,7 +3751,11 @@ impl JakApp {
             } else {
                 self.db_prefs.installed_built_at.replace('T', " ").replace('Z', " UTC")
             };
-            let stats_line = format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours));
+            let stats_line = if self.router.gazetteer_count >= 1000 {
+                format!("{stops_n} stops • {routes_n} routes • {}k POIs", self.router.gazetteer_count / 1000)
+            } else {
+                format!("{stops_n} stops • {routes_n} routes • Auto: {}", interval_label(self.db_prefs.interval_hours))
+            };
             let built_line = format!("Built: {built}  •  Checked: {}", format_age(self.db_prefs.last_check_epoch));
             renderer.text(gl, &mut ui_batch, &stats_line, mx + pad_m, my + 52.0 * dp, 11.2 * dp, in_w, pal.text, Weight::Regular);
             renderer.text(gl, &mut ui_batch, &built_line, mx + pad_m, my + 70.0 * dp, 10.0 * dp, in_w, pal.muted, Weight::Regular);

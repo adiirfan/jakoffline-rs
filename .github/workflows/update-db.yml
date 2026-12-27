@@ -16,6 +16,7 @@ on:
       - 'training/build_db.py'
       - 'training/pois_jakarta.py'
       - 'training/rail_jakarta.py'
+      - 'tools/build_jakarta_pois.py'
       - 'tools/publish_db.py'
       - '.github/workflows/update-db.yml'
 
@@ -38,12 +39,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Fetch previous db_manifest.json (if any)
+      - name: Fetch previous db_manifest.json & POI cache (if any)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /tmp/jak-db-out
+          mkdir -p /tmp/jak-db-out /tmp/jak-db-prev
           gh release download db-latest -p db_manifest.json -D /tmp/jak-db-prev 2>/dev/null || true
+          gh release download db-latest -p jakarta_pois_cache.tsv.gz -D /tmp/jak-db-prev 2>/dev/null || true
+
+      - name: Install DuckDB if POI cache missing
+        run: |
+          if [ ! -f /tmp/jak-db-prev/jakarta_pois_cache.tsv.gz ]; then
+            pip install -q duckdb
+          fi
 
       - name: Download GTFS, compile & validate tj_offline.db
         id: build
@@ -52,38 +60,39 @@ jobs:
           if [ "${{ inputs.force }}" = "true" ]; then
             FORCE_FLAG="--force"
           fi
+          POI_FLAG=""
+          if [ -f /tmp/jak-db-prev/jakarta_pois_cache.tsv.gz ]; then
+            POI_FLAG="--poi-cache /tmp/jak-db-prev/jakarta_pois_cache.tsv.gz"
+          fi
           python3 tools/publish_db.py \
             --out-dir /tmp/jak-db-out \
             --prev-manifest /tmp/jak-db-prev/db_manifest.json \
-            $FORCE_FLAG
+            $POI_FLAG $FORCE_FLAG
 
       - name: Publish rolling db-latest GitHub Release
         if: steps.build.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES="Automated offline Jakarta transit database build (${{ steps.build.outputs.built_at_utc }}).
-          - Stops: ${{ steps.build.outputs.stops_count }} | Routes: ${{ steps.build.outputs.routes_count }}
+          NOTES="Automated offline Jakarta transit & POI database build (${{ steps.build.outputs.built_at_utc }}).
+          - Stops: ${{ steps.build.outputs.stops_count }} | Routes: ${{ steps.build.outputs.routes_count }} | Jabodetabek POIs: ${{ steps.build.outputs.gazetteer_count }}
           - Compressed OTA size: ${{ steps.build.outputs.gz_mb }} MB (\`tj_offline.db.gz\`)
           - SHA-256: \`${{ steps.build.outputs.db_sha256 }}\`
 
           Apps automatically check \`db_manifest.json\` on the user-configured interval and hot-reload without needing an app update."
+          ASSETS="/tmp/jak-db-out/tj_offline.db.gz /tmp/jak-db-out/tj_offline.db /tmp/jak-db-out/db_manifest.json"
+          if [ -f /tmp/jak-db-out/jakarta_pois_cache.tsv.gz ]; then
+            ASSETS="$ASSETS /tmp/jak-db-out/jakarta_pois_cache.tsv.gz"
+          fi
           if gh release view db-latest >/dev/null 2>&1; then
-            gh release upload db-latest \
-              /tmp/jak-db-out/tj_offline.db.gz \
-              /tmp/jak-db-out/tj_offline.db \
-              /tmp/jak-db-out/db_manifest.json \
-              --clobber
+            gh release upload db-latest $ASSETS --clobber
             gh release edit db-latest \
-              --title "Offline Transit Database (Latest)" \
+              --title "Offline Transit & POI Database (Latest)" \
               --notes "$NOTES" \
               --latest=false
           else
-            gh release create db-latest \
-              /tmp/jak-db-out/tj_offline.db.gz \
-              /tmp/jak-db-out/tj_offline.db \
-              /tmp/jak-db-out/db_manifest.json \
-              --title "Offline Transit Database (Latest)" \
+            gh release create db-latest $ASSETS \
+              --title "Offline Transit & POI Database (Latest)" \
               --notes "$NOTES" \
               --latest=false
           fi
