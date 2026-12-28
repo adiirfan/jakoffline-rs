@@ -2792,13 +2792,15 @@ impl TransitRouter {
             }
             let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
             let extra_fare_units = ((j.est_fare_idr - 3500).max(0) as f64) / 3500.0;
-            // Apply walk reluctance for walking legs (0.018 min/m so Shelter PIK 2 at 397 m beats
-            // Mega Kuningan at 525 m), and a lighter distance preference (0.002 min/m) for motorized
-            // ride/drive access legs whose real road travel time is already inside `est_total_min`.
+            // Apply strictly monotonic walk reluctance for pedestrian legs (including `Auto` up to 2.5 km,
+            // preventing a 1512 m walk from getting a cheaper motorized penalty than a 101 m door-to-door
+            // Metrotrans drop-off!), and a light distance tiebreaker for explicit Ride/Drive or >2.5 km AMARI legs.
             let access_pen = |w: &WalkSegment| -> f64 {
-                let eff_p = opts.access_profile.resolve_for_distance(w.walk_m as f64);
-                if eff_p == AccessProfile::Walk && w.walk_m <= 2500 {
-                    w.walk_m as f64 * 0.018
+                let is_walk = opts.access_profile == AccessProfile::Walk
+                    || (opts.access_profile == AccessProfile::Auto && w.walk_m <= 2500);
+                if is_walk {
+                    let m = w.walk_m as f64;
+                    m * 0.018 + (m - 600.0).max(0.0) * 0.022
                 } else {
                     w.walk_m as f64 * 0.002
                 }
@@ -2841,6 +2843,7 @@ impl TransitRouter {
 
         let mut chosen: Vec<RouteOption> = Vec::new();
         let mut used_keys: HashSet<Vec<String>> = HashSet::new();
+        let mut used_stop_footprints: HashSet<Vec<(String, String)>> = HashSet::new();
         for (_, j) in &ranked {
             let combo: Vec<String> = j.legs.iter().map(|l| l.route.to_lowercase()).collect();
             if excl.contains(&combo) {
@@ -2859,10 +2862,72 @@ impl TransitRouter {
             if used_keys.contains(&dedup_key) && !chosen.is_empty() {
                 continue;
             }
+            // Skip parallel-corridor clones with identical (board_stop, alight_stop) on every leg
+            // (e.g. T31 -> 9A and T31 -> 9 both doing Petamburan -> Widya Chandra Telkomsel), since
+            // `populate_parallel_alt_routes` already lists parallel alternatives inside Opt 1!
+            let stop_fp: Vec<(String, String)> = j
+                .legs
+                .iter()
+                .map(|l| (normalize_text(&l.board_stop), normalize_text(&l.alight_stop)))
+                .collect();
+            if !opts.prefer_seat && used_stop_footprints.contains(&stop_fp) && !chosen.is_empty() {
+                continue;
+            }
+            // Skip strictly dominated alternatives (worse or equal on ALL four axes: time, transfers, fare,
+            // AND total walking distance) so an option slot is never wasted on e.g. riding a parallel bus
+            // one extra stop past the optimal drop-off (`9A -> Denpasar 981m` when `9 -> Widya Chandra 696m`
+            // is faster, same fare, same transfers, AND a 285m shorter walk!).
+            if !opts.prefer_seat {
+                let j_walk = j.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0)
+                    + j.walk_end.as_ref().map(|w| w.walk_m).unwrap_or(0);
+                let strictly_dominated = chosen.iter().any(|c| {
+                    let c_walk = c.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0)
+                        + c.walk_end.as_ref().map(|w| w.walk_m).unwrap_or(0);
+                    j.est_total_min >= c.est_total_min
+                        && j.transfers >= c.transfers
+                        && j.est_fare_idr >= c.est_fare_idr
+                        && j_walk >= c_walk
+                });
+                if strictly_dominated {
+                    continue;
+                }
+            }
             used_keys.insert(dedup_key);
+            used_stop_footprints.insert(stop_fp);
             chosen.push(j.clone());
             if chosen.len() >= 3 {
                 break;
+            }
+        }
+        // Fallback fill if Pareto filtering left fewer than 3 options
+        if chosen.len() < 3 && !chosen.is_empty() {
+            for (_, j) in &ranked {
+                let combo: Vec<String> = j.legs.iter().map(|l| l.route.to_lowercase()).collect();
+                if excl.contains(&combo) {
+                    continue;
+                }
+                let dedup_key: Vec<String> = if opts.prefer_seat {
+                    j.legs.iter().map(|l| format!("{}@{}", l.route.to_lowercase(), l.board_stop.to_lowercase())).collect()
+                } else {
+                    combo
+                };
+                if used_keys.contains(&dedup_key) {
+                    continue;
+                }
+                let stop_fp: Vec<(String, String)> = j
+                    .legs
+                    .iter()
+                    .map(|l| (normalize_text(&l.board_stop), normalize_text(&l.alight_stop)))
+                    .collect();
+                if !opts.prefer_seat && used_stop_footprints.contains(&stop_fp) {
+                    continue;
+                }
+                used_keys.insert(dedup_key);
+                used_stop_footprints.insert(stop_fp);
+                chosen.push(j.clone());
+                if chosen.len() >= 3 {
+                    break;
+                }
             }
         }
         if chosen.is_empty() {
@@ -3513,5 +3578,36 @@ mod tests {
             }
         }
         assert_eq!(ok_count, venues.len(), "All 16 real Jakarta venues should resolve & route cleanly!");
+    }
+
+    #[test]
+    fn lotte_mall_jakarta_includes_front_door_metrotrans() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !db.exists() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let opts = RouteQueryOptions {
+            time_str: Some("13:30".to_string()),
+            ..Default::default()
+        };
+        let res = router.find_route("Tokyo Riverside Selatan", "Lotte Mall Jakarta", &opts);
+        assert_eq!(res.status, "ok");
+        println!("STATUS: {} ({} -> {})", res.status, res.origin, res.destination);
+        for o in &res.options {
+            let legs = o.legs.iter().map(|l| format!("{}({}->{}, {}m)", l.route, l.board_stop, l.alight_stop, l.est_ride_min)).collect::<Vec<_>>().join(" + ");
+            let we = o.walk_end.as_ref().map(|w| format!("{}m/{}min", w.walk_m, w.walk_min)).unwrap_or_else(|| "0m".into());
+            println!("  Opt {}: {}m Rp{} tr={} walk_end={} | {}", o.option, o.est_total_min, o.est_fare_idr, o.transfers, we, legs);
+        }
+        let has_front_metrotrans = res.options.iter().any(|o| {
+            let uses_satrio_bus = o.legs.iter().any(|l| matches!(l.route.as_str(), "6D" | "5F" | "6K"));
+            let close_drop = o.walk_end.as_ref().map(|w| w.walk_m <= 200).unwrap_or(true);
+            uses_satrio_bus && close_drop
+        });
+        assert!(has_front_metrotrans, "Expected front-door Metrotrans (6D/5F/6K) dropping within 200m of Lotte Mall Jakarta!");
+        let has_6d_single_transfer = res.options.iter().any(|o| {
+            o.legs.iter().any(|l| l.route == "6D") && o.transfers <= 1
+        });
+        assert!(has_6d_single_transfer, "Expected 1-transfer T31 -> 6D Metrotrans option for Lotte Mall Jakarta!");
     }
 }
