@@ -717,12 +717,24 @@ mod ios_app {
             seed_db
         };
         let pm_path = res_dir.join("jakarta.pmtiles");
+        // Enable optional iOS CoreML ANE OTA overlay (<Documents>/ai_ota) so lm_head/vocab_map updates
+        // never require re-downloading frozen 243 MB embed_weight.q8 or reinstalling the IPA.
+        if let Some(ref docs) = docs_dir {
+            let ota_dir = docs.join("ai_ota");
+            let _ = std::fs::create_dir_all(&ota_dir);
+            unsafe {
+                std::env::set_var("JAK_COREML_OTA_DIR", &ota_dir);
+            }
+        }
         // Prefer Apple Neural Engine (CoreML) bundle when present on physical iOS devices;
-        // gracefully fall back to GGUF (Metal / BLAS) otherwise.
+        // gracefully fall back to modular base GGUF or legacy merged GGUF otherwise.
         let ane_candidate = res_dir.join("qwen3_5_0_8b_ane");
+        let base_gguf_candidate = res_dir.join("qwen35-0.8b-base-Q4_K_M.gguf");
         let gguf_candidate = res_dir.join("tj-qwen35-0.8b-Q4_K_M.gguf");
         let model_path = if ane_candidate.join("chunk_a.mlmodelc").exists() {
             Some(ane_candidate)
+        } else if base_gguf_candidate.is_file() {
+            Some(base_gguf_candidate)
         } else if gguf_candidate.is_file() {
             Some(gguf_candidate)
         } else {

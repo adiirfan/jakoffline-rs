@@ -9,6 +9,9 @@ unsafe extern "C" {
     fn jak_llama_load(model_path: *const c_char, n_ctx: c_int, n_threads: c_int) -> *mut c_void;
     fn jak_llama_backend_name(handle: *mut c_void) -> *const c_char;
     fn jak_llama_is_compact(handle: *mut c_void) -> c_int;
+    fn jak_llama_has_lora(handle: *mut c_void) -> c_int;
+    fn jak_llama_lora_version(handle: *mut c_void) -> *const c_char;
+    fn jak_llama_reload_lora(handle: *mut c_void, lora_path: *const c_char, medusa_path: *const c_char) -> c_int;
     fn jak_llama_warmup_prefix(handle: *mut c_void, prefix: *const c_char) -> c_int;
     fn jak_llama_complete(
         handle: *mut c_void,
@@ -56,6 +59,8 @@ pub struct EmbeddedLlm {
     pub model_name: String,
     pub backend_name: String,
     pub is_compact: bool,
+    pub has_lora: bool,
+    pub lora_version: String,
 }
 
 unsafe impl Send for EmbeddedLlm {}
@@ -96,6 +101,8 @@ impl EmbeddedLlm {
                 model_name,
                 backend_name,
                 is_compact,
+                has_lora: false,
+                lora_version: String::new(),
             });
         }
 
@@ -119,12 +126,23 @@ impl EmbeddedLlm {
                 }
             };
             let is_compact = unsafe { jak_llama_is_compact(ptr) != 0 };
+            let has_lora = unsafe { jak_llama_has_lora(ptr) != 0 };
+            let lora_version = unsafe {
+                let p = jak_llama_lora_version(ptr);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
             return Ok(Self {
                 ptr,
                 kind: BackendKind::Llama,
                 model_name,
                 backend_name,
                 is_compact,
+                has_lora,
+                lora_version,
             });
         }
 
@@ -135,6 +153,42 @@ impl EmbeddedLlm {
     #[cfg(not(any(jak_has_llama, jak_has_coreml)))]
     pub fn load(_model_path: &Path, _n_ctx: i32, _n_threads: i32) -> Result<Self, String> {
         Err("jak-llm built without embedded llama.cpp or CoreML".to_string())
+    }
+
+    #[cfg(any(jak_has_llama, jak_has_coreml))]
+    pub fn reload_lora(&mut self, lora_path: &Path, medusa_path: Option<&Path>) -> bool {
+        match self.kind {
+            #[cfg(jak_has_llama)]
+            BackendKind::Llama => {
+                let Ok(c_lora) = CString::new(lora_path.to_string_lossy().as_bytes()) else {
+                    return false;
+                };
+                let c_med = medusa_path
+                    .and_then(|p| CString::new(p.to_string_lossy().as_bytes()).ok());
+                let med_ptr = c_med.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+                let ok = unsafe { jak_llama_reload_lora(self.ptr, c_lora.as_ptr(), med_ptr) != 0 };
+                if ok {
+                    self.is_compact = unsafe { jak_llama_is_compact(self.ptr) != 0 };
+                    self.has_lora = unsafe { jak_llama_has_lora(self.ptr) != 0 };
+                    self.lora_version = unsafe {
+                        let p = jak_llama_lora_version(self.ptr);
+                        if p.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(p).to_string_lossy().into_owned()
+                        }
+                    };
+                }
+                ok
+            }
+            #[cfg(jak_has_coreml)]
+            BackendKind::CoreMl => false,
+        }
+    }
+
+    #[cfg(not(any(jak_has_llama, jak_has_coreml)))]
+    pub fn reload_lora(&mut self, _lora_path: &Path, _medusa_path: Option<&Path>) -> bool {
+        false
     }
 
     #[cfg(any(jak_has_llama, jak_has_coreml))]

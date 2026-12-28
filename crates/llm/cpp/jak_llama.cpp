@@ -1,9 +1,9 @@
 #include "llama.h"
 
+#include <sys/stat.h>
+#include <cstdlib>
 #if defined(__ANDROID__)
 #include <android/log.h>
-#include <cstdlib>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #define JAK_LOG(...) __android_log_print(ANDROID_LOG_INFO, "JakOffline", __VA_ARGS__)
@@ -278,9 +278,12 @@ struct JakLlamaHandle {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     llama_sampler * smpl = nullptr;
+    llama_adapter_lora * lora = nullptr;
     int n_ctx = 2048;
     int n_batch = 512;
+    bool is_compact = false;
     std::string backend_name = "CPU";
+    std::string lora_version;
     // Cached system-prompt KV + recurrent state snapshot for instant follow-up turns
     std::string cached_prefix;
     int cached_n_tokens = 0;
@@ -289,6 +292,39 @@ struct JakLlamaHandle {
     std::vector<uint8_t> scratch_state;
     MedusaSidecar medusa;
 };
+
+static bool file_exists(const std::string & p) {
+    struct stat st{};
+    return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static std::string dirname_of(const std::string & path) {
+    size_t slash = path.find_last_of('/');
+    return (slash != std::string::npos) ? path.substr(0, slash) : ".";
+}
+
+static bool detect_lora_compact_and_version(const llama_adapter_lora * adapter, std::string & out_ver) {
+    out_ver.clear();
+    if (!adapter) return false;
+    char buf[256] = {};
+    if (llama_adapter_meta_val_str(adapter, "jak.adapter.version", buf, sizeof(buf)) > 0) {
+        out_ver = buf;
+    }
+    buf[0] = '\0';
+    if (llama_adapter_meta_val_str(adapter, "jak.compact", buf, sizeof(buf)) > 0) {
+        std::string v(buf);
+        if (v == "1" || v == "true" || v == "True") return true;
+    }
+    buf[0] = '\0';
+    if (llama_adapter_meta_val_str(adapter, "general.name", buf, sizeof(buf)) > 0) {
+        std::string s(buf);
+        for (char & c : s) if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+        if (s.find("compact") != std::string::npos || s.find("v4") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static std::once_flag g_backend_once;
 
@@ -460,8 +496,8 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
             continue;
         }
 
-        // Load pruned 8K lm_head + 4-head Medusa-MTP sidecar automatically for Compact v4 models!
-        // When loaded, llama.cpp skips the 248K-vocab 210 MB output projection completely (~30x faster verify!).
+        // Detect whether this GGUF is already a merged fine-tune OR a frozen base model that takes a runtime LoRA adapter.
+        bool model_is_merged = false;
         bool model_is_compact = false;
         {
             char mbuf[256] = {};
@@ -469,19 +505,51 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
             if (mn > 0) {
                 std::string ms(mbuf);
                 for (char & c : ms) if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+                if (ms.find("merged") != std::string::npos || ms.find("compact") != std::string::npos || ms.find("v4") != std::string::npos) {
+                    model_is_merged = true;
+                }
                 if (ms.find("compact") != std::string::npos || ms.find("v4") != std::string::npos) {
                     model_is_compact = true;
                 }
             }
         }
+
+        // Load optional runtime LoRA adapter on top of frozen base model (~20 MB instead of 505 MB full updates!)
+        std::string dir = dirname_of(std::string(model_path));
+        llama_adapter_lora * lora = nullptr;
+        std::string lora_version;
+        if (!model_is_merged) {
+            std::string lora_path;
+            const char * env_lora = std::getenv("JAK_LORA_GGUF");
+            if (env_lora && env_lora[0] != '\0' && file_exists(env_lora)) {
+                lora_path = env_lora;
+            } else if (file_exists(dir + "/jak_lora.gguf")) {
+                lora_path = dir + "/jak_lora.gguf";
+            } else if (file_exists(dir + "/jak_lora_v4.gguf")) {
+                lora_path = dir + "/jak_lora_v4.gguf";
+            }
+            if (!lora_path.empty()) {
+                lora = llama_adapter_lora_init(model, lora_path.c_str());
+                if (lora) {
+                    if (detect_lora_compact_and_version(lora, lora_version)) {
+                        model_is_compact = true;
+                    }
+                    JAK_LOG("loaded runtime LoRA adapter: %s (ver=%s compact=%d)",
+                            lora_path.c_str(), lora_version.c_str(), (int) model_is_compact);
+                } else {
+                    JAK_LOG("WARNING: llama_adapter_lora_init failed for %s", lora_path.c_str());
+                }
+            }
+        }
+
+        // Load pruned 8K lm_head + 4-head Medusa-MTP sidecar automatically for Compact models (merged OR Base+LoRA)!
+        // When loaded, llama.cpp skips the 248K-vocab 210 MB output projection completely (~30x faster verify!).
         MedusaSidecar medusa;
         if (model_is_compact) {
-            std::string mp(model_path);
-            size_t slash = mp.find_last_of('/');
-            std::string dir = (slash != std::string::npos) ? mp.substr(0, slash) : ".";
             const char * env_off = std::getenv("JAK_NO_MEDUSA");
             if (!env_off || env_off[0] != '1') {
-                if (!load_medusa_sidecar(dir + "/jak_medusa_v4.bin", medusa)) {
+                if (!load_medusa_sidecar(dir + "/jak_medusa_v4.bin", medusa)
+                    && !load_medusa_sidecar(dir + "/jak_medusa.bin", medusa)) {
                     const char * env_med = std::getenv("JAK_MEDUSA_BIN");
                     if (env_med && env_med[0] != '\0') {
                         load_medusa_sidecar(env_med, medusa);
@@ -512,8 +580,16 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
         llama_context * ctx = llama_init_from_model(model, cparams);
         if (!ctx) {
             JAK_LOG("llama_init_from_model FAILED for backend=%s", att.label.c_str());
+            if (lora) llama_adapter_lora_free(lora);
             llama_model_free(model);
             continue;
+        }
+
+        if (lora) {
+            float scale = 1.0f;
+            if (llama_set_adapters_lora(ctx, &lora, 1, &scale) != 0) {
+                JAK_LOG("WARNING: llama_set_adapters_lora failed for backend=%s", att.label.c_str());
+            }
         }
 
         auto sparams = llama_sampler_chain_default_params();
@@ -525,12 +601,17 @@ void * jak_llama_load(const char * model_path, int n_ctx, int n_threads) {
         h->model = model;
         h->ctx = ctx;
         h->smpl = smpl;
+        h->lora = lora;
         h->n_ctx = (int) cparams.n_ctx;
         h->n_batch = (int) cparams.n_batch;
+        h->is_compact = model_is_compact;
         h->backend_name = att.label;
+        h->lora_version = lora_version;
         h->medusa = std::move(medusa);
-        JAK_LOG("llama READY on backend=%s (n_ctx=%d threads=%d medusa=%u)",
-                att.label.c_str(), h->n_ctx, threads, h->medusa.loaded ? h->medusa.num_heads : 0u);
+        JAK_LOG("llama READY on backend=%s (n_ctx=%d threads=%d lora=%s compact=%d medusa=%u)",
+                att.label.c_str(), h->n_ctx, threads,
+                h->lora ? (h->lora_version.empty() ? "yes" : h->lora_version.c_str()) : "none",
+                (int) h->is_compact, h->medusa.loaded ? h->medusa.num_heads : 0u);
         return h;
     }
 
@@ -544,20 +625,62 @@ const char * jak_llama_backend_name(void * raw_handle) {
 
 int jak_llama_is_compact(void * raw_handle) {
     if (!raw_handle) return 0;
+    return static_cast<JakLlamaHandle *>(raw_handle)->is_compact ? 1 : 0;
+}
+
+const char * jak_llama_lora_version(void * raw_handle) {
+    if (!raw_handle) return "";
+    return static_cast<JakLlamaHandle *>(raw_handle)->lora_version.c_str();
+}
+
+int jak_llama_has_lora(void * raw_handle) {
+    if (!raw_handle) return 0;
+    return static_cast<JakLlamaHandle *>(raw_handle)->lora ? 1 : 0;
+}
+
+int jak_llama_reload_lora(void * raw_handle, const char * lora_path, const char * medusa_path) {
+    if (!raw_handle || !lora_path || lora_path[0] == '\0') return 0;
     auto * h = static_cast<JakLlamaHandle *>(raw_handle);
-    if (!h->model) return 0;
-    char buf[256] = {};
-    int n = llama_model_meta_val_str(h->model, "general.name", buf, sizeof(buf));
-    if (n > 0) {
-        std::string s(buf);
-        for (char & c : s) {
-            if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
-        }
-        if (s.find("compact") != std::string::npos || s.find("v4") != std::string::npos) {
-            return 1;
+    if (!h->model || !h->ctx) return 0;
+
+    llama_adapter_lora * next_lora = llama_adapter_lora_init(h->model, lora_path);
+    if (!next_lora) {
+        JAK_LOG("jak_llama_reload_lora: failed to init %s", lora_path);
+        return 0;
+    }
+
+    float scale = 1.0f;
+    if (llama_set_adapters_lora(h->ctx, &next_lora, 1, &scale) != 0) {
+        llama_adapter_lora_free(next_lora);
+        JAK_LOG("jak_llama_reload_lora: failed to attach %s", lora_path);
+        return 0;
+    }
+    if (h->lora) {
+        llama_adapter_lora_free(h->lora);
+    }
+    h->lora = next_lora;
+    std::string ver;
+    if (detect_lora_compact_and_version(h->lora, ver)) {
+        h->is_compact = true;
+    }
+    h->lora_version = ver;
+
+    // Invalidate cached KV/recurrent prefix because adapter weights changed
+    h->cached_prefix.clear();
+    h->cached_n_tokens = 0;
+    h->cached_state.clear();
+    llama_memory_clear(llama_get_memory(h->ctx), true);
+
+    if (medusa_path && medusa_path[0] != '\0' && file_exists(medusa_path)) {
+        MedusaSidecar next_med;
+        if (load_medusa_sidecar(medusa_path, next_med)) {
+            h->medusa = std::move(next_med);
         }
     }
-    return 0;
+    JAK_LOG("jak_llama_reload_lora OK: %s (ver=%s compact=%d medusa=%u)",
+            lora_path, h->lora_version.c_str(), (int) h->is_compact,
+            h->medusa.loaded ? h->medusa.num_heads : 0u);
+    return 1;
 }
 
 static bool decode_tokens_at(llama_context * ctx, int n_batch, const llama_token * toks, int n_toks, int start_pos) {
@@ -1386,6 +1509,7 @@ void jak_llama_free(void * raw_handle) {
     auto * h = static_cast<JakLlamaHandle *>(raw_handle);
     if (h->smpl) llama_sampler_free(h->smpl);
     if (h->ctx) llama_free(h->ctx);
+    if (h->lora) llama_adapter_lora_free(h->lora);
     if (h->model) llama_model_free(h->model);
     delete h;
 }

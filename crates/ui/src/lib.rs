@@ -16,9 +16,9 @@ use guidance::{
     delete_trip_state, load_trip_state, save_trip_state, SavedTripGuidance,
 };
 use updater::{
-    format_age, interval_label, is_update_due, load_prefs, save_prefs, spawn_db_update_check,
-    spawn_model_download, DbUpdateEvent, DbUpdatePrefs, ModelDownloadEvent, INTERVAL_OPTIONS,
-    MODEL_FILENAME,
+    format_age, has_any_ai_installed, has_modular_ai_installed, interval_label, is_update_due,
+    load_ai_state, load_prefs, save_prefs, spawn_db_update_check, spawn_model_download,
+    DbUpdateEvent, DbUpdatePrefs, ModelDownloadEvent, INTERVAL_OPTIONS,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use holo_glass_draw::batch::Batch;
@@ -118,6 +118,11 @@ enum AiReq {
     RestoreRoute(RouteResponse),
     ReloadDb(PathBuf),
     LoadModel(PathBuf),
+    ReloadLora {
+        base_path: PathBuf,
+        lora_path: PathBuf,
+        medusa_path: Option<PathBuf>,
+    },
     ClearChat,
 }
 
@@ -536,6 +541,11 @@ impl JakApp {
                                 assistant.load_new_model(new_model);
                                 let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
                             }
+                            AiReq::ReloadLora { base_path, lora_path, medusa_path } => {
+                                let _ = ai_resp_tx.send(AiResp::EngineStatus("Qwen3.5-0.8B • Updating…".to_string()));
+                                assistant.reload_lora(&base_path, &lora_path, medusa_path.as_deref());
+                                let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
+                            }
                             AiReq::SetGpsOrigin(stop_name) => {
                                 assistant.set_gps_origin(stop_name);
                             }
@@ -915,13 +925,18 @@ impl JakApp {
     }
 
     pub fn set_model_download_dir(&mut self, dir: PathBuf) {
-        let installed = dir.join(MODEL_FILENAME).is_file();
+        let modular = has_modular_ai_installed(&dir);
+        let any = has_any_ai_installed(&dir);
+        let st = load_ai_state(&dir);
         self.model_download_dir = Some(dir);
         if !self.model_downloading {
-            self.model_dl_status = if installed {
-                "Installed (505 MB)".to_string()
+            self.model_dl_status = if modular {
+                let ver = if st.adapter_version.is_empty() { "v4" } else { st.adapter_version.as_str() };
+                format!("Modular Base + LoRA {ver} installed")
+            } else if any {
+                "Legacy model installed (upgrade to Modular)".to_string()
             } else {
-                "Not installed (505 MB)".to_string()
+                "Not installed (Base + ~19 MB LoRA)".to_string()
             };
         }
     }
@@ -933,10 +948,15 @@ impl JakApp {
         let Some(dir) = self.model_download_dir.clone() else {
             return;
         };
+        let modular = has_modular_ai_installed(&dir);
         self.model_downloading = true;
         self.model_dl_bytes = 0;
-        self.model_dl_total = updater::MODEL_EXPECTED_BYTES;
-        self.model_dl_status = "Connecting to download AI model…".to_string();
+        self.model_dl_total = if modular { 20_000_000 } else { updater::MODEL_EXPECTED_BYTES };
+        self.model_dl_status = if modular {
+            "Checking incremental LoRA update…".to_string()
+        } else {
+            "Connecting to download AI model…".to_string()
+        };
         self.model_dl_cancel = Arc::new(AtomicBool::new(false));
         spawn_model_download(dir, self.model_tx.clone(), self.model_dl_cancel.clone());
     }
@@ -953,20 +973,42 @@ impl JakApp {
         while let Ok(ev) = self.model_rx.try_recv() {
             changed = true;
             match ev {
-                ModelDownloadEvent::Progress { downloaded, total } => {
+                ModelDownloadEvent::Stage(msg) => {
+                    self.model_dl_status = msg;
+                }
+                ModelDownloadEvent::Progress { downloaded, total, stage } => {
                     self.model_dl_bytes = downloaded;
                     self.model_dl_total = total.max(1);
                     let pct = ((downloaded as f64 / self.model_dl_total as f64) * 100.0).clamp(0.0, 100.0);
                     let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
                     let tot_mb = self.model_dl_total as f64 / (1024.0 * 1024.0);
-                    self.model_dl_status = format!("Downloading {pct:.0}% ({dl_mb:.0} / {tot_mb:.0} MB)…");
+                    self.model_dl_status = format!("{stage}: {pct:.0}% ({dl_mb:.1} / {tot_mb:.1} MB)");
                 }
-                ModelDownloadEvent::Finished(path) => {
+                ModelDownloadEvent::UpToDate { adapter_version } => {
+                    self.model_downloading = false;
+                    self.model_dl_status = format!("AI up to date (LoRA {adapter_version})");
+                }
+                ModelDownloadEvent::Finished {
+                    base_path,
+                    lora_path,
+                    medusa_path,
+                    adapter_version,
+                    incremental,
+                } => {
                     self.model_downloading = false;
                     self.model_dl_bytes = self.model_dl_total;
-                    self.model_dl_status = "Downloaded! Loading Qwen3.5-0.8B…".to_string();
-                    self.ai_badge = "Qwen3.5-0.8B • Loading".to_string();
-                    let _ = self.ai_tx.send(AiReq::LoadModel(path));
+                    if incremental {
+                        self.model_dl_status = format!("Updated LoRA {adapter_version}! Hot-swapping…");
+                        let _ = self.ai_tx.send(AiReq::ReloadLora {
+                            base_path,
+                            lora_path,
+                            medusa_path,
+                        });
+                    } else {
+                        self.model_dl_status = format!("Downloaded Base + LoRA {adapter_version}! Loading…");
+                        self.ai_badge = "Qwen3.5-0.8B • Loading".to_string();
+                        let _ = self.ai_tx.send(AiReq::LoadModel(base_path));
+                    }
                 }
                 ModelDownloadEvent::Cancelled => {
                     self.model_downloading = false;
@@ -2724,26 +2766,37 @@ impl JakApp {
                         ui_batch.rect(fill_r, Rgba::hex(0xF59E0B).with_alpha(0.28), 8.0 * dp);
                     }
                 }
-                let status_line = if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Downloaded") {
-                    format!("Active: {}", self.ai_badge)
-                } else if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Not installed") {
+                let status_line = if !self.model_downloading
+                    && ai_loaded
+                    && !self.ai_badge.contains("Loading")
+                    && !self.ai_badge.contains("Updating")
+                    && (self.model_dl_status.starts_with("Downloaded")
+                        || self.model_dl_status.starts_with("Updated LoRA")
+                        || self.model_dl_status.starts_with("Not installed"))
+                {
                     format!("Active: {}", self.ai_badge)
                 } else {
                     self.model_dl_status.clone()
                 };
                 renderer.text(gl, &mut ui_batch, &status_line, ast_r.x + 10.0 * dp, ast_r.y + 18.2 * dp, 10.2 * dp, in_w - 20.0 * dp, ast_fg, Weight::Bold);
 
-                // Download / Cancel button
+                // Download / Check Incremental Update / Cancel button
+                let modular_ready = self
+                    .model_download_dir
+                    .as_deref()
+                    .is_some_and(has_modular_ai_installed);
                 let mdl_r = Rect::new(mx + pad_m, sep_y + 64.0 * dp, in_w, 38.0 * dp);
                 let (mdl_bg, mdl_fg, mdl_lbl, mdl_act) = if self.model_downloading {
                     (Rgba::hex(0xDC2626), Rgba::hex(0xFFFFFF), "Cancel AI Download", Action::CancelModelDownload)
+                } else if modular_ready {
+                    (Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF), "Check AI Update (~19 MB LoRA)", Action::StartModelDownload)
                 } else if ai_loaded {
-                    (pal.surface_2, pal.text, "Re-download AI Model (505 MB)", Action::StartModelDownload)
+                    (pal.surface_2, pal.text, "Switch to Modular AI (Base + LoRA)", Action::StartModelDownload)
                 } else {
-                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (505 MB)", Action::StartModelDownload)
+                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (Base + LoRA)", Action::StartModelDownload)
                 };
                 ui_batch.rect(mdl_r, mdl_bg, 11.0 * dp);
-                if !self.model_downloading && ai_loaded {
+                if !self.model_downloading && !modular_ready && ai_loaded {
                     ui_batch.outline(mdl_r, pal.border, 11.0 * dp, 1.0 * dp);
                 }
                 let mtw = renderer.measure(mdl_lbl, 11.8 * dp, in_w - 16.0 * dp, Weight::Bold);
@@ -2753,7 +2806,7 @@ impl JakApp {
                 renderer.text(
                     gl,
                     &mut ui_batch,
-                    "Auto-loads with 8K NEON + Medusa",
+                    "Base downloaded once • Future updates only ~19 MB LoRA",
                     mx + pad_m,
                     sep_y + 116.0 * dp,
                     9.3 * dp,
@@ -3848,26 +3901,37 @@ impl JakApp {
                         ui_batch.rect(fill_r, Rgba::hex(0xF59E0B).with_alpha(0.28), 8.0 * dp);
                     }
                 }
-                let status_line = if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Downloaded") {
-                    format!("Active: {}", self.ai_badge)
-                } else if !self.model_downloading && ai_loaded && self.model_dl_status.starts_with("Not installed") {
+                let status_line = if !self.model_downloading
+                    && ai_loaded
+                    && !self.ai_badge.contains("Loading")
+                    && !self.ai_badge.contains("Updating")
+                    && (self.model_dl_status.starts_with("Downloaded")
+                        || self.model_dl_status.starts_with("Updated LoRA")
+                        || self.model_dl_status.starts_with("Not installed"))
+                {
                     format!("Active: {}", self.ai_badge)
                 } else {
                     self.model_dl_status.clone()
                 };
                 renderer.text(gl, &mut ui_batch, &status_line, ast_r.x + 10.0 * dp, ast_r.y + 18.2 * dp, 10.2 * dp, in_w - 20.0 * dp, ast_fg, Weight::Bold);
 
-                // Download / Cancel button
+                // Download / Check Incremental Update / Cancel button
+                let modular_ready = self
+                    .model_download_dir
+                    .as_deref()
+                    .is_some_and(has_modular_ai_installed);
                 let mdl_r = Rect::new(mx + pad_m, sep_y + 64.0 * dp, in_w, 38.0 * dp);
                 let (mdl_bg, mdl_fg, mdl_lbl, mdl_act) = if self.model_downloading {
                     (Rgba::hex(0xDC2626), Rgba::hex(0xFFFFFF), "Cancel AI Download", Action::CancelModelDownload)
+                } else if modular_ready {
+                    (Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF), "Check AI Update (~19 MB LoRA)", Action::StartModelDownload)
                 } else if ai_loaded {
-                    (pal.surface_2, pal.text, "Re-download AI Model (505 MB)", Action::StartModelDownload)
+                    (pal.surface_2, pal.text, "Switch to Modular AI (Base + LoRA)", Action::StartModelDownload)
                 } else {
-                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (505 MB)", Action::StartModelDownload)
+                    (Rgba::hex(0x059669), Rgba::hex(0xFFFFFF), "Download AI Model (Base + LoRA)", Action::StartModelDownload)
                 };
                 ui_batch.rect(mdl_r, mdl_bg, 11.0 * dp);
-                if !self.model_downloading && ai_loaded {
+                if !self.model_downloading && !modular_ready && ai_loaded {
                     ui_batch.outline(mdl_r, pal.border, 11.0 * dp, 1.0 * dp);
                 }
                 let mtw = renderer.measure(mdl_lbl, 11.8 * dp, in_w - 16.0 * dp, Weight::Bold);
@@ -3877,7 +3941,7 @@ impl JakApp {
                 renderer.text(
                     gl,
                     &mut ui_batch,
-                    "Auto-loads with 8K NEON + Medusa",
+                    "Base downloaded once • Future updates only ~19 MB LoRA",
                     mx + pad_m,
                     sep_y + 116.0 * dp,
                     9.3 * dp,

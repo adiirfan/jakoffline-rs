@@ -20,17 +20,94 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/adiirfan/jakoffline-rs/releases/download/db-latest/db_manifest.json";
 
+pub const DEFAULT_AI_MANIFEST_URL: &str =
+    "https://github.com/adiirfan/jakoffline-rs/releases/download/ai-latest/ai_manifest.json";
+pub const FALLBACK_AI_MANIFEST_URL: &str =
+    "https://huggingface.co/sebekblessing/jakoffline-qwen3.5-0.8b/resolve/main/ai_manifest.json";
+
+pub const BASE_MODEL_FILENAME: &str = "qwen35-0.8b-base-Q4_K_M.gguf";
+pub const LORA_FILENAME: &str = "jak_lora.gguf";
+pub const MEDUSA_FILENAME: &str = "jak_medusa_v4.bin";
 pub const MODEL_FILENAME: &str = "tj-qwen35-0.8b-Q4_K_M.gguf";
-pub const MODEL_EXPECTED_BYTES: u64 = 529_296_832;
-pub const DEFAULT_MODEL_URL: &str =
-    "https://huggingface.co/sebekblessing/jakoffline-qwen3.5-0.8b/resolve/main/tj-qwen35-0.8b-Q4_K_M.gguf";
-pub const FALLBACK_MODEL_URL: &str =
-    "https://github.com/adiirfan/jakoffline-rs/releases/download/v0.3.0/tj-qwen35-0.8b-Q4_K_M.gguf";
+pub const MODEL_EXPECTED_BYTES: u64 = 542_000_000;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AiInstalledState {
+    pub adapter_version: String,
+    pub base_sha256: String,
+    pub lora_sha256: String,
+    pub medusa_sha256: String,
+    pub checked_epoch: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AiComponentSpec {
+    pub filename: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub gz_size: u64,
+    pub sha256: String,
+    pub url: String,
+    #[serde(default)]
+    pub fallback_url: String,
+    #[serde(default)]
+    pub gzipped: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AiManifest {
+    pub schema_version: u32,
+    pub adapter_version: String,
+    #[serde(default)]
+    pub built_at_utc: String,
+    pub base_gguf: AiComponentSpec,
+    pub lora_gguf: AiComponentSpec,
+    #[serde(default)]
+    pub medusa_bin: Option<AiComponentSpec>,
+}
+
+pub fn load_ai_state(dest_dir: &Path) -> AiInstalledState {
+    let p = dest_dir.join("ai_installed.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AiInstalledState>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ai_state(dest_dir: &Path, state: &AiInstalledState) {
+    let _ = std::fs::create_dir_all(dest_dir);
+    let tmp = dest_dir.join("ai_installed.json.tmp");
+    let dst = dest_dir.join("ai_installed.json");
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
+pub fn has_modular_ai_installed(dest_dir: &Path) -> bool {
+    dest_dir.join(BASE_MODEL_FILENAME).is_file() && dest_dir.join(LORA_FILENAME).is_file()
+}
+
+pub fn has_any_ai_installed(dest_dir: &Path) -> bool {
+    has_modular_ai_installed(dest_dir) || dest_dir.join(MODEL_FILENAME).is_file()
+}
 
 #[derive(Clone, Debug)]
 pub enum ModelDownloadEvent {
-    Progress { downloaded: u64, total: u64 },
-    Finished(PathBuf),
+    Stage(String),
+    Progress { downloaded: u64, total: u64, stage: String },
+    UpToDate { adapter_version: String },
+    Finished {
+        base_path: PathBuf,
+        lora_path: PathBuf,
+        medusa_path: Option<PathBuf>,
+        adapter_version: String,
+        incremental: bool,
+    },
     Cancelled,
     Failed(String),
 }
@@ -43,9 +120,9 @@ pub fn spawn_model_download(
     let _ = std::thread::Builder::new()
         .name("jak-model-dl".to_string())
         .spawn(move || {
-            match run_model_download(&dest_dir, &tx, &cancel) {
-                Ok(path) => {
-                    let _ = tx.send(ModelDownloadEvent::Finished(path));
+            match run_modular_model_sync(&dest_dir, &tx, &cancel) {
+                Ok(ev) => {
+                    let _ = tx.send(ev);
                 }
                 Err(msg) if msg == "cancelled" => {
                     let _ = tx.send(ModelDownloadEvent::Cancelled);
@@ -57,103 +134,243 @@ pub fn spawn_model_download(
         });
 }
 
-fn run_model_download(
-    dest_dir: &Path,
-    tx: &Sender<ModelDownloadEvent>,
-    cancel: &AtomicBool,
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Storage error: {e}"))?;
-    let final_path = dest_dir.join(MODEL_FILENAME);
-    let part_path = dest_dir.join(format!("{MODEL_FILENAME}.part"));
-    let _ = std::fs::remove_file(&part_path);
-
+fn fetch_ai_manifest(agent: &ureq::Agent) -> Result<AiManifest, String> {
     let mut urls: Vec<String> = Vec::new();
-    if let Ok(u) = std::env::var("JAK_MODEL_URL") {
+    if let Ok(u) = std::env::var("JAK_AI_MANIFEST_URL") {
         let t = u.trim();
         if !t.is_empty() {
             urls.push(t.to_string());
         }
     }
-    urls.push(DEFAULT_MODEL_URL.to_string());
-    urls.push(FALLBACK_MODEL_URL.to_string());
+    urls.push(DEFAULT_AI_MANIFEST_URL.to_string());
+    urls.push(FALLBACK_AI_MANIFEST_URL.to_string());
 
-    let cfg = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(25)))
-        .max_redirects(10)
-        .build();
-    let agent: ureq::Agent = cfg.into();
+    let mut last_err = "Offline — cannot check AI updates".to_string();
+    for url in &urls {
+        if !allowed_url(url) {
+            continue;
+        }
+        match agent.get(url).header("User-Agent", "JakOffline/1.0").call() {
+            Ok(mut resp) => {
+                let body = resp
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|e| format!("AI manifest read error: {e}"))?;
+                let m: AiManifest = serde_json::from_str(&body)
+                    .map_err(|e| format!("Invalid AI manifest: {e}"))?;
+                if m.schema_version != 1 {
+                    return Err(format!("Unsupported AI manifest v{}", m.schema_version));
+                }
+                return Ok(m);
+            }
+            Err(e) => {
+                eprintln!("[jak-ai-ota] manifest fetch error for {url}: {e}");
+                last_err = "Check internet connection".to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
 
-    let mut last_err = "Download failed (offline?)".to_string();
+fn component_matches(
+    path: &Path,
+    expected_sha: &str,
+    expected_size: u64,
+    cached_sha: &str,
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    if expected_size > 0 && meta.len() != expected_size {
+        return false;
+    }
+    if !cached_sha.is_empty() && cached_sha.eq_ignore_ascii_case(expected_sha) {
+        return true;
+    }
+    // Verify hash on disk once (for pre-populated or manually copied files)
+    sha256_file(path)
+        .map(|h| h.eq_ignore_ascii_case(expected_sha))
+        .unwrap_or(false)
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+fn download_component(
+    agent: &ureq::Agent,
+    spec: &AiComponentSpec,
+    dest_path: &Path,
+    expected_magic: Option<&[u8; 4]>,
+    stage_label: &str,
+    prev_done: u64,
+    grand_total: u64,
+    tx: &Sender<ModelDownloadEvent>,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    let mut urls = Vec::new();
+    if allowed_url(&spec.url) {
+        urls.push(spec.url.clone());
+    }
+    if !spec.fallback_url.is_empty() && allowed_url(&spec.fallback_url) {
+        urls.push(spec.fallback_url.clone());
+    }
+    if urls.is_empty() {
+        return Err(format!("No valid download URL for {}", spec.filename));
+    }
+
+    let part_path = dest_path.with_extension("ota.part");
+    let _ = std::fs::remove_file(&part_path);
+    let mut last_err = format!("Failed to download {}", spec.filename);
+
     for url in &urls {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
         }
-        let resp = match agent.get(url).header("User-Agent", "JakOffline/1.0").call() {
+        let mut resp = match agent.get(url).header("User-Agent", "JakOffline/1.0").call() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("[jak-model-dl] fetch error for {url}: {e}");
+                eprintln!("[jak-ai-ota] fetch error for {url}: {e}");
                 last_err = "Download failed (check internet)".to_string();
                 continue;
             }
         };
-        let mut resp = resp;
-        let total = resp
+        let wire_len = resp
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n > 100_000_000)
-            .unwrap_or(MODEL_EXPECTED_BYTES);
+            .unwrap_or_else(|| if spec.gzipped && spec.gz_size > 0 { spec.gz_size } else { spec.size });
+        let total = grand_total.max(prev_done + wire_len).max(1);
 
         let mut out_file =
             File::create(&part_path).map_err(|e| format!("Cannot create file: {e}"))?;
-        let mut reader = resp.body_mut().as_reader();
+        let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
-        let mut downloaded: u64 = 0;
         let mut magic = [0u8; 4];
-        let mut magic_got: usize = 0;
+        let mut magic_got = 0usize;
+        let mut raw_written: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
         let mut last_emit_bytes: u64 = 0;
-        let _ = tx.send(ModelDownloadEvent::Progress { downloaded: 0, total });
+        let _ = tx.send(ModelDownloadEvent::Progress {
+            downloaded: prev_done,
+            total,
+            stage: stage_label.to_string(),
+        });
 
         let mut stream_err: Option<String> = None;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                stream_err = Some("cancelled".to_string());
-                break;
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if magic_got < 4 {
-                        let take = (4 - magic_got).min(n);
-                        magic[magic_got..magic_got + take].copy_from_slice(&buf[..take]);
-                        magic_got += take;
-                        if magic_got == 4 && &magic != b"GGUF" {
-                            stream_err = Some("Invalid model file (not GGUF)".to_string());
-                            break;
-                        }
-                    }
-                    if let Err(e) = out_file.write_all(&buf[..n]) {
-                        stream_err = Some(format!("Disk write error: {e}"));
-                        break;
-                    }
-                    downloaded += n as u64;
-                    if downloaded.saturating_sub(last_emit_bytes) >= 2 * 1024 * 1024
-                        || last_emit.elapsed() >= Duration::from_millis(350)
-                    {
-                        last_emit = Instant::now();
-                        last_emit_bytes = downloaded;
-                        let _ = tx.send(ModelDownloadEvent::Progress { downloaded, total });
-                    }
-                }
-                Err(e) => {
-                    stream_err = Some(format!("Network error: {e}"));
+        let wire_done: u64 = if spec.gzipped {
+            let cr = CountingReader {
+                inner: resp.body_mut().as_reader(),
+                bytes: 0,
+            };
+            let mut dec = GzDecoder::new(cr);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    stream_err = Some("cancelled".to_string());
                     break;
                 }
+                match dec.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if magic_got < 4 {
+                            let take = (4 - magic_got).min(n);
+                            magic[magic_got..magic_got + take].copy_from_slice(&buf[..take]);
+                            magic_got += take;
+                            if let Some(exp) = expected_magic {
+                                if magic_got == 4 && &magic != exp {
+                                    stream_err = Some(format!("Invalid file header for {}", spec.filename));
+                                    break;
+                                }
+                            }
+                        }
+                        hasher.update(&buf[..n]);
+                        if let Err(e) = out_file.write_all(&buf[..n]) {
+                            stream_err = Some(format!("Disk write error: {e}"));
+                            break;
+                        }
+                        raw_written += n as u64;
+                        let wire_so_far = dec.get_ref().bytes;
+                        if wire_so_far.saturating_sub(last_emit_bytes) >= 512 * 1024
+                            || last_emit.elapsed() >= Duration::from_millis(250)
+                        {
+                            last_emit = Instant::now();
+                            last_emit_bytes = wire_so_far;
+                            let _ = tx.send(ModelDownloadEvent::Progress {
+                                downloaded: prev_done + wire_so_far,
+                                total,
+                                stage: stage_label.to_string(),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(format!("Decompress error: {e}"));
+                        break;
+                    }
+                }
             }
-        }
+            dec.get_ref().bytes
+        } else {
+            let mut reader = resp.body_mut().as_reader();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    stream_err = Some("cancelled".to_string());
+                    break;
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if magic_got < 4 {
+                            let take = (4 - magic_got).min(n);
+                            magic[magic_got..magic_got + take].copy_from_slice(&buf[..take]);
+                            magic_got += take;
+                            if let Some(exp) = expected_magic {
+                                if magic_got == 4 && &magic != exp {
+                                    stream_err = Some(format!("Invalid file header for {}", spec.filename));
+                                    break;
+                                }
+                            }
+                        }
+                        hasher.update(&buf[..n]);
+                        if let Err(e) = out_file.write_all(&buf[..n]) {
+                            stream_err = Some(format!("Disk write error: {e}"));
+                            break;
+                        }
+                        raw_written += n as u64;
+                        if raw_written.saturating_sub(last_emit_bytes) >= 2 * 1024 * 1024
+                            || last_emit.elapsed() >= Duration::from_millis(300)
+                        {
+                            last_emit = Instant::now();
+                            last_emit_bytes = raw_written;
+                            let _ = tx.send(ModelDownloadEvent::Progress {
+                                downloaded: prev_done + raw_written,
+                                total,
+                                stage: stage_label.to_string(),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(format!("Network error: {e}"));
+                        break;
+                    }
+                }
+            }
+            raw_written
+        };
+
+        let _ = out_file.flush();
         drop(out_file);
 
         if let Some(err) = stream_err {
@@ -164,21 +381,168 @@ fn run_model_download(
             last_err = err;
             continue;
         }
-        if downloaded < 100_000_000 || &magic != b"GGUF" {
+        let actual_sha = hasher.finalize_hex();
+        if !spec.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&spec.sha256) {
             let _ = std::fs::remove_file(&part_path);
-            last_err = "Incomplete model download".to_string();
+            last_err = format!("Checksum mismatch for {}", spec.filename);
             continue;
         }
-        let _ = std::fs::remove_file(&final_path);
-        std::fs::rename(&part_path, &final_path)
-            .map_err(|e| format!("Failed to save model: {e}"))?;
-        let _ = tx.send(ModelDownloadEvent::Progress {
-            downloaded,
-            total: downloaded,
-        });
-        return Ok(final_path);
+        if raw_written < 1024 {
+            let _ = std::fs::remove_file(&part_path);
+            last_err = format!("Incomplete download for {}", spec.filename);
+            continue;
+        }
+        let _ = std::fs::remove_file(dest_path);
+        std::fs::rename(&part_path, dest_path)
+            .map_err(|e| format!("Failed to save {}: {e}", spec.filename))?;
+        return Ok(wire_done.max(wire_len));
     }
+
     Err(last_err)
+}
+
+fn run_modular_model_sync(
+    dest_dir: &Path,
+    tx: &Sender<ModelDownloadEvent>,
+    cancel: &AtomicBool,
+) -> Result<ModelDownloadEvent, String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("Storage error: {e}"))?;
+    let _ = tx.send(ModelDownloadEvent::Stage("Checking AI manifest…".to_string()));
+
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .max_redirects(10)
+        .build();
+    let agent: ureq::Agent = cfg.into();
+
+    let manifest = fetch_ai_manifest(&agent)?;
+    let mut state = load_ai_state(dest_dir);
+
+    let base_path = dest_dir.join(BASE_MODEL_FILENAME);
+    let lora_path = dest_dir.join(LORA_FILENAME);
+    let medusa_path = dest_dir.join(MEDUSA_FILENAME);
+
+    let need_base = !component_matches(
+        &base_path,
+        &manifest.base_gguf.sha256,
+        manifest.base_gguf.size,
+        &state.base_sha256,
+    );
+    let need_lora = !component_matches(
+        &lora_path,
+        &manifest.lora_gguf.sha256,
+        manifest.lora_gguf.size,
+        &state.lora_sha256,
+    );
+    let need_medusa = manifest.medusa_bin.as_ref().is_some_and(|m| {
+        !component_matches(&medusa_path, &m.sha256, m.size, &state.medusa_sha256)
+    });
+
+    if !need_base && !need_lora && !need_medusa {
+        state.adapter_version = manifest.adapter_version.clone();
+        state.base_sha256 = manifest.base_gguf.sha256.clone();
+        state.lora_sha256 = manifest.lora_gguf.sha256.clone();
+        if let Some(m) = &manifest.medusa_bin {
+            state.medusa_sha256 = m.sha256.clone();
+        }
+        state.checked_epoch = now_epoch();
+        save_ai_state(dest_dir, &state);
+        return Ok(ModelDownloadEvent::UpToDate {
+            adapter_version: manifest.adapter_version,
+        });
+    }
+
+    let wire_sz = |s: &AiComponentSpec| -> u64 {
+        if s.gzipped && s.gz_size > 0 { s.gz_size } else { s.size }
+    };
+    let mut grand_total: u64 = 0;
+    if need_base { grand_total += wire_sz(&manifest.base_gguf); }
+    if need_lora { grand_total += wire_sz(&manifest.lora_gguf); }
+    if need_medusa {
+        if let Some(m) = &manifest.medusa_bin {
+            grand_total += wire_sz(m);
+        }
+    }
+
+    let incremental = !need_base;
+    let mut done_bytes: u64 = 0;
+
+    if need_base {
+        done_bytes += download_component(
+            &agent,
+            &manifest.base_gguf,
+            &base_path,
+            Some(b"GGUF"),
+            "Base model (1-time)",
+            done_bytes,
+            grand_total,
+            tx,
+            cancel,
+        )?;
+        state.base_sha256 = manifest.base_gguf.sha256.clone();
+        save_ai_state(dest_dir, &state);
+    }
+
+    if need_lora {
+        let lbl = format!("LoRA {} delta", manifest.adapter_version);
+        done_bytes += download_component(
+            &agent,
+            &manifest.lora_gguf,
+            &lora_path,
+            Some(b"GGUF"),
+            &lbl,
+            done_bytes,
+            grand_total,
+            tx,
+            cancel,
+        )?;
+        state.lora_sha256 = manifest.lora_gguf.sha256.clone();
+        state.adapter_version = manifest.adapter_version.clone();
+        save_ai_state(dest_dir, &state);
+    }
+
+    if need_medusa {
+        if let Some(m) = &manifest.medusa_bin {
+            done_bytes += download_component(
+                &agent,
+                m,
+                &medusa_path,
+                Some(b"JMED"),
+                "Medusa head delta",
+                done_bytes,
+                grand_total,
+                tx,
+                cancel,
+            )?;
+            state.medusa_sha256 = m.sha256.clone();
+            save_ai_state(dest_dir, &state);
+        }
+    }
+
+    state.adapter_version = manifest.adapter_version.clone();
+    state.checked_epoch = now_epoch();
+    save_ai_state(dest_dir, &state);
+
+    // Clean up legacy merged GGUF if user upgraded to modular Base+LoRA (saves 505 MB storage!)
+    let legacy = dest_dir.join(MODEL_FILENAME);
+    if legacy.is_file() && base_path.is_file() && lora_path.is_file() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    let _ = tx.send(ModelDownloadEvent::Progress {
+        downloaded: done_bytes.max(grand_total),
+        total: done_bytes.max(grand_total).max(1),
+        stage: "Done".to_string(),
+    });
+
+    Ok(ModelDownloadEvent::Finished {
+        base_path,
+        lora_path,
+        medusa_path: medusa_path.is_file().then_some(medusa_path),
+        adapter_version: manifest.adapter_version,
+        incremental,
+    })
 }
 
 /// Allowed auto-update check intervals in hours (0 = manual only).

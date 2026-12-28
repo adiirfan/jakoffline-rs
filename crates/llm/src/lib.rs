@@ -9,7 +9,7 @@ use jak_router::{RouteQueryOptions, RouteResponse, TransitRouter};
 use llama_ffi::EmbeddedLlm;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const SYSTEM_PROMPT: &str = "You are an offline Jakarta transit guide (TransJakarta, Mikrotrans, MRT, LRT, KRL, KA Bandara). Always call find_route before answering. Keep exact stop names/qualifiers and prior origin/destination on follow-ups.";
@@ -162,6 +162,24 @@ impl LocalAssistant {
         self.ensure_loaded()
     }
 
+    pub fn reload_lora(&mut self, base_path: &Path, lora_path: &Path, medusa_path: Option<&Path>) -> bool {
+        let same_base = self
+            .model_path
+            .as_deref()
+            .is_some_and(|p| p == base_path);
+        if same_base {
+            if let Some(llm) = &mut self.embedded {
+                if llm.reload_lora(lora_path, medusa_path) {
+                    if llm.is_compact {
+                        let _ = llm.warmup_prefix(&format!("<|im_start|>system\n{COMPACT_SYSTEM_PROMPT}"));
+                    }
+                    return true;
+                }
+            }
+        }
+        self.load_new_model(base_path.to_path_buf())
+    }
+
     pub fn engine_badge(&self) -> String {
         if let Some(llm) = &self.embedded {
             format!("Qwen3.5-0.8B • {}", llm.backend_name)
@@ -173,7 +191,7 @@ impl LocalAssistant {
         } else if self.llama_url.is_some() {
             "Qwen3.5-0.8B • Local".to_string()
         } else {
-            "Offline Router".to_string()
+            "Local Router".to_string()
         }
     }
 
@@ -1588,7 +1606,7 @@ mod tests {
         assert!(db.is_file(), "DB missing: {}", db.display());
         assert!(gguf.exists(), "Model missing: {}", gguf.display());
 
-        let router = TransitRouter::open(&db).expect("load db");
+        let _router = TransitRouter::open(&db).expect("load db");
         let mut a = LocalAssistant::with_model(Some(gguf), None);
         assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
 
@@ -1823,7 +1841,7 @@ mod tests {
     fn probe_pasir_putih_and_ratu_plaza_llm() {
         let db = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
         let gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v4-compact-Q4_K_M.gguf");
-        let router = TransitRouter::open(&db).expect("load db");
+        let _router = TransitRouter::open(&db).expect("load db");
         let mut a = LocalAssistant::with_model(Some(gguf), None);
         assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
 
@@ -1846,6 +1864,66 @@ mod tests {
             println!("  LLM_RAW: {:?}", ext.as_ref().map(|x| (&x.0, &x.1, &x.2)));
             println!("  RULE:    {:?}", a.extract_pair(q));
             println!("  ROUTE:   {resolved_d}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_modular_base_plus_lora() {
+        let db = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        let base_gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/qwen35-0.8b-base-Q4_K_M.gguf");
+        let merged_gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v4-compact-Q4_K_M.gguf");
+        let lora_gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/jak_lora_v4.gguf");
+        let _router = TransitRouter::open(&db).expect("load db");
+
+        let cases = [
+            ("dari Halte Layur ke PIK 2", "Halte Layur", "PIK 2"),
+            ("Mau ke pasir putih pik 2", "Buddha Tzu Chi", "pasir putih"),
+            ("Mau ke ratu plaza senayan", "Buddha Tzu Chi", "ratu plaza"),
+            ("Mau ke treasury tower", "Buddha Tzu Chi", "treasury tower"),
+            ("dari Blok M ke Manggarai", "Blok M", "Manggarai"),
+            ("from Tanjung Duren to PIK 2 biar dapet duduk", "Tanjung Duren", "PIK 2"),
+            ("dari PIK ke Blok M lewat Senayan", "PIK", "Blok M"),
+            ("Mau ke Velbak jam 23:30", "Buddha Tzu Chi", "Velbak"),
+        ];
+
+        for (label, gguf_path) in [("MERGED_V4", &merged_gguf), ("BASE+LORA_V4", &base_gguf)] {
+            let t_load = std::time::Instant::now();
+            let mut a = LocalAssistant::with_model(Some(gguf_path.clone()), None);
+            assert!(a.ensure_loaded(), "Failed to load {label}!");
+            let load_ms = t_load.elapsed().as_millis();
+            let mut times = Vec::new();
+            let mut ok_count = 0usize;
+            for (q, _eo, ed) in &cases {
+                a.reset_conversation();
+                a.gps_origin = Some("@gps:-6.1080,106.7394|Buddha Tzu Chi".to_string());
+                let t0 = std::time::Instant::now();
+                let ext = a.extract_via_embedded_llm(q);
+                let dt = t0.elapsed().as_millis();
+                times.push(dt);
+                let pass = ext.as_ref().is_some_and(|x| {
+                    let d = &x.1;
+                    d.to_lowercase().contains(&ed.to_lowercase())
+                        || ed.to_lowercase().contains(&d.to_lowercase())
+                });
+                if pass { ok_count += 1; }
+                println!("[{label}] ({dt:4} ms) {q} => {:?} (pass={pass})", ext.as_ref().map(|x| (&x.0, &x.1, &x.2)));
+            }
+            let avg: u128 = times.iter().sum::<u128>() / times.len().max(1) as u128;
+            println!("=== {label}: load={load_ms}ms avg={avg}ms pass={ok_count}/{} ===", cases.len());
+
+            // Also verify live hot-reload of LoRA adapter without reloading the 505 MB base!
+            if label == "BASE+LORA_V4" {
+                let t_hr = std::time::Instant::now();
+                let reloaded = a.embedded.as_mut().unwrap().reload_lora(&lora_gguf, None);
+                println!("=== HOT_RELOAD_LORA: ok={reloaded} time={}ms ===", t_hr.elapsed().as_millis());
+                assert!(reloaded, "Hot reload of LoRA failed!");
+                a.reset_conversation();
+                a.gps_origin = Some("@gps:-6.1080,106.7394|Buddha Tzu Chi".to_string());
+                let ext = a.extract_via_embedded_llm("dari Blok M ke PIK 2");
+                println!("=== POST_HOT_RELOAD: {:?} ===", ext);
+                assert!(ext.is_some(), "Post-hot-reload extraction failed!");
+            }
         }
     }
 }

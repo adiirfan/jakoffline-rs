@@ -49,7 +49,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
             System.loadLibrary("jakoffline")
         }
         private const val REQ_LOC = 101
-        private const val GGUF_NAME = "tj-qwen35-0.8b-Q4_K_M.gguf"
+        private const val BASE_GGUF_NAME = "qwen35-0.8b-base-Q4_K_M.gguf"
+        private const val LEGACY_GGUF_NAME = "tj-qwen35-0.8b-Q4_K_M.gguf"
     }
 
     private external fun nativeInit(dataDir: String, modelPath: String, density: Float, safeTop: Float, safeBottom: Float)
@@ -477,13 +478,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, LocationListener, Senso
     }
 
     private fun findModelPath(): String {
-        val candidates = listOfNotNull(
-            getExternalFilesDir(null)?.let { File(it, GGUF_NAME) },
-            File(filesDir, GGUF_NAME),
-        )
-        for (f in candidates) {
-            if (f.isFile && f.length() > 10_000_000L) {
-                return f.absolutePath
+        val dirs = listOfNotNull(getExternalFilesDir(null), filesDir)
+        // Prefer modular frozen base GGUF (paired with incremental jak_lora.gguf + jak_medusa_v4.bin)
+        for (d in dirs) {
+            val base = File(d, BASE_GGUF_NAME)
+            if (base.isFile && base.length() > 100_000_000L) {
+                return base.absolutePath
+            }
+        }
+        // Fallback to legacy merged GGUF for existing installs
+        for (d in dirs) {
+            val legacy = File(d, LEGACY_GGUF_NAME)
+            if (legacy.isFile && legacy.length() > 10_000_000L) {
+                return legacy.absolutePath
             }
         }
         return ""

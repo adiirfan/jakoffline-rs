@@ -1179,6 +1179,17 @@ static bool feed_tokens_batched(
     return true;
 }
 
+static std::string resolve_coreml_asset(const std::string & ota_dir, const std::string & bundle_dir, const std::string & rel) {
+    if (!ota_dir.empty()) {
+        std::string cand = ota_dir + "/" + rel;
+        struct stat st{};
+        if (stat(cand.c_str(), &st) == 0) {
+            return cand;
+        }
+    }
+    return bundle_dir + "/" + rel;
+}
+
 extern "C" {
 
 void * jak_coreml_load(const char * bundle_dir_c) {
@@ -1187,11 +1198,16 @@ void * jak_coreml_load(const char * bundle_dir_c) {
         @autoreleasepool {
             std::string dir(bundle_dir_c);
             while (!dir.empty() && dir.back() == '/') dir.pop_back();
+            std::string ota_dir;
+            if (const char * env_ota = std::getenv("JAK_COREML_OTA_DIR")) {
+                ota_dir = env_ota;
+                while (!ota_dir.empty() && ota_dir.back() == '/') ota_dir.pop_back();
+            }
 
             auto * h = new JakCoreMLHandle();
 
-            // 0. Parse meta.json
-            std::string meta_path = dir + "/meta.json";
+            // 0. Parse meta.json (OTA overlay takes precedence over app bundle!)
+            std::string meta_path = resolve_coreml_asset(ota_dir, dir, "meta.json");
             NSData * metaData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:meta_path.c_str()]];
             std::vector<int> req_sizes = {1, 5, 12, 16};
             if (metaData && metaData.length > 0) {
@@ -1246,9 +1262,9 @@ void * jak_coreml_load(const char * bundle_dir_c) {
             }
             h->vocab = llama_model_get_vocab(h->vocab_model);
 
-            // 1b. Load optional pruned output vocab map (vocab_map.bin)
+            // 1b. Load optional pruned output vocab map (vocab_map.bin — OTA overlay supported!)
             {
-                std::string vm_path = dir + "/vocab_map.bin";
+                std::string vm_path = resolve_coreml_asset(ota_dir, dir, "vocab_map.bin");
                 std::ifstream vf(vm_path, std::ios::binary);
                 if (vf) {
                     uint32_t cnt = 0;
@@ -1315,7 +1331,7 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                 std::string fn = (S == 1) ? "decode_s1" : ("prefill_s" + std::to_string(S));
                 for (int c = 0; c < h->num_chunks; ++c) {
                     const char * chunk_name = names[c];
-                    std::string mlc = dir + "/" + chunk_name + ".mlmodelc";
+                    std::string mlc = resolve_coreml_asset(ota_dir, dir, std::string(chunk_name) + ".mlmodelc");
                     MLModel * __strong * dst_slot = &loaded_models[c][si];
                     dispatch_group_async(grp, q, ^{
                         @autoreleasepool {
@@ -1336,7 +1352,7 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                 }
             }
             {
-                std::string head_mlc = dir + "/lm_head.mlmodelc";
+                std::string head_mlc = resolve_coreml_asset(ota_dir, dir, "lm_head.mlmodelc");
                 dispatch_group_async(grp, q, ^{
                     @autoreleasepool {
                         MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
