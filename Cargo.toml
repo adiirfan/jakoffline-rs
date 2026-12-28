@@ -13,7 +13,7 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 version = "0.3.0"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 holo-glass = { git = "https://github.com/holo-collab/holo-glass", rev = "69158b1af73c0444ff8d19766661f3248226a493", features = ["wgpu"] }

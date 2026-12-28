@@ -91,4 +91,7 @@ bash tools/bundle-ios.sh sim      # -> target/ios/sim/JakOffline.app
 
 ## License
 
-Apache-2.0
+- **Source Code (`jakoffline-rs`)**: Licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** — Copyright (c) 2026 Adi Irfan. Anyone who modifies, redistributes, or operates a modified version as a service must release the complete corresponding source code under AGPL-3.0.
+- **Fine-Tuned Model Weights, LoRA Adapters & Training Dataset** ([Hugging Face](https://huggingface.co/sebekblessing)): Licensed under **[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)** (**Non-Commercial, Share-Alike**) — personal, academic, and non-commercial use only; commercial use is prohibited without a separate license from the author.
+- **Commercial Licensing**: For commercial rights or proprietary licensing of the app, router, model weights, or dataset, please contact the author directly.
+- **Third-Party Components**: Base model weights `Qwen3.5-0.8B` (Apache-2.0), `llama.cpp` (MIT), map vector data © OpenStreetMap contributors / Protomaps (ODbL) & Overture Maps Foundation (CDLA-Permissive-2.0), and official Jakarta public transit GTFS schedules.
