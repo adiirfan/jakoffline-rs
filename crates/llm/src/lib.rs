@@ -45,6 +45,7 @@ pub struct RouteFilters {
     pub reversed: bool,
     pub alt_step: usize,
     pub access_profile: jak_router::AccessProfile,
+    pub tariff_mode: jak_router::TariffMode,
 }
 
 #[derive(Clone, Debug)]
@@ -261,7 +262,8 @@ impl LocalAssistant {
             || new_filters.bus_only != self.filters.bus_only
             || new_filters.prefer_seat != self.filters.prefer_seat
             || new_filters.reversed != self.filters.reversed
-            || new_filters.access_profile != self.filters.access_profile;
+            || new_filters.access_profile != self.filters.access_profile
+            || new_filters.tariff_mode != self.filters.tariff_mode;
         if reset_alts {
             self.shown_combos.clear();
         }
@@ -302,6 +304,7 @@ impl LocalAssistant {
             time_str: time_str.map(|s| s.to_string()),
             prefer_seat: self.filters.prefer_seat,
             access_profile: self.filters.access_profile,
+            tariff_mode: self.filters.tariff_mode,
             ..Default::default()
         };
         if self.filters.cheaper {
@@ -1333,6 +1336,11 @@ fn format_detailed_reply(res: &RouteResponse, indonesian: bool, filters: &RouteF
     if filters.cheaper { tags.push("Cheapest"); }
     if filters.bus_only { tags.push("Bus Only"); }
     if filters.prefer_seat { tags.push("Seat First"); }
+    if filters.tariff_mode == jak_router::TariffMode::Tariff2027 && !jak_router::TariffMode::is_2027_cutover_reached() {
+        tags.push("Sim 2027");
+    } else if filters.tariff_mode == jak_router::TariffMode::Tariff2026 && jak_router::TariffMode::is_2027_cutover_reached() {
+        tags.push("Tarif 2026");
+    }
     if filters.reversed { tags.push("Reversed"); }
     if filters.alt_step > 0 { tags.push("Alternative"); }
     let tag_str = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(" • ")) };
@@ -1606,7 +1614,7 @@ mod tests {
         assert!(db.is_file(), "DB missing: {}", db.display());
         assert!(gguf.exists(), "Model missing: {}", gguf.display());
 
-        let _router = TransitRouter::open(&db).expect("load db");
+        let router = TransitRouter::open(&db).expect("load db");
         let mut a = LocalAssistant::with_model(Some(gguf), None);
         assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
 
@@ -1841,7 +1849,7 @@ mod tests {
     fn probe_pasir_putih_and_ratu_plaza_llm() {
         let db = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
         let gguf = PathBuf::from("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/finetune/tj-qwen35-0.8b-v4-compact-Q4_K_M.gguf");
-        let _router = TransitRouter::open(&db).expect("load db");
+        let router = TransitRouter::open(&db).expect("load db");
         let mut a = LocalAssistant::with_model(Some(gguf), None);
         assert!(a.ensure_loaded(), "Failed to load embedded GGUF!");
 

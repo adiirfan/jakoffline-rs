@@ -32,7 +32,7 @@ use jak_map::{
     lat_to_world_y, lon_to_world_x, nav_project_point, parse_hex_color, rasterize_route_overlay,
     MapEngine, MapTheme, NavFrameParams, PlaceLabel, RasterTile, TileKey,
 };
-use jak_router::{AccessProfile, RouteOption, RouteResponse, TransitRouter};
+use jak_router::{AccessProfile, RouteOption, RouteResponse, TariffMode, TransitRouter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -69,6 +69,7 @@ pub enum Action {
     ToggleBusOnly,
     ToggleSeatFirst,
     ToggleReverse,
+    ToggleTariffSim,
     SetAccessProfile(AccessProfile),
     ClearChat,
     SelectOption(usize),
@@ -1949,6 +1950,35 @@ impl JakApp {
                 let lbl = if f.reversed { "Going back (reversed)" } else { "Original direction" };
                 self.dispatch_filter_toggle(f, lbl);
             }
+            Action::ToggleTariffSim => {
+                let next_2027 = !self.filters.tariff_mode.is_2027_effective();
+                let mut f = self.filters.clone();
+                f.tariff_mode = if next_2027 {
+                    TariffMode::Tariff2027
+                } else {
+                    TariffMode::Tariff2026
+                };
+                self.filters = f.clone();
+                // Instant 0 ms re-pricing of all displayed routes & chat history bubbles!
+                if let Some(r) = &mut self.current_route {
+                    r.apply_tariff_mode(next_2027);
+                }
+                for msg in &mut self.chat {
+                    if let Some(r) = &mut msg.route {
+                        r.apply_tariff_mode(next_2027);
+                    }
+                }
+                let _ = self.ai_tx.send(AiReq::SyncFilters(f.clone()));
+                // If Cheaper filter is active, re-run RAPTOR so route ranking reflects 2027 fares too!
+                if f.cheaper && self.has_active_route() {
+                    let lbl = if next_2027 {
+                        "Simulasi Tarif 2 Jan 2027 (Cheaper)"
+                    } else {
+                        "Tarif 2026 (Cheaper)"
+                    };
+                    self.dispatch_filter_toggle(f, lbl);
+                }
+            }
             Action::SetAccessProfile(profile) => {
                 let mut f = self.filters.clone();
                 if f.access_profile == profile {
@@ -3175,11 +3205,37 @@ impl JakApp {
             self.hits.push(HitBox { rect: r, action: act });
             rx -= 7.0 * dp;
         };
+        let use_2027 = self.filters.tariff_mode.is_2027_effective();
+        let cutover_live = TariffMode::is_2027_cutover_reached();
+        let sim_lbl = if use_2027 {
+            if cutover_live { "2027" } else { "✓ 2027" }
+        } else if cutover_live {
+            "2026"
+        } else {
+            "2027"
+        };
         if portrait {
-            add_hud_pill("Fit", 42.0 * dp, Action::FitRoute);
-            add_hud_pill(theme_lbl, 64.0 * dp, Action::ToggleTheme);
+            add_hud_pill("Fit", 40.0 * dp, Action::FitRoute);
+            add_hud_pill(theme_lbl, 60.0 * dp, Action::ToggleTheme);
             let db_lbl = if self.db_checking { "DB…" } else { "DB" };
-            add_hud_pill(db_lbl, 40.0 * dp, Action::ToggleDbModal);
+            add_hud_pill(db_lbl, 38.0 * dp, Action::ToggleDbModal);
+            // Compact 1-tap 2 Jan 2027 Tariff Simulator pill (highlighted amber when simulating 2027!)
+            let sim_w = if use_2027 && !cutover_live { 58.0 * dp } else { 46.0 * dp };
+            rx -= sim_w;
+            let sr = Rect::new(rx, hud_y, sim_w, 34.0 * dp);
+            if use_2027 {
+                let bg = if cutover_live { Rgba::hex(0x059669) } else { Rgba::hex(0xD97706) };
+                ui_batch.rect(sr, bg, sr.h * 0.5);
+                ui_batch.outline(sr, Rgba::hex(0xFFFFFF).with_alpha(0.45), sr.h * 0.5, 1.0 * dp);
+                let tw = renderer.measure(sim_lbl, 11.0 * dp, sim_w - 6.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, sim_lbl, sr.x + (sim_w - tw) * 0.5, sr.y + 21.5 * dp, 11.0 * dp, sim_w - 6.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+            } else {
+                ui_batch.glass(sr, sr.h * 0.5, pal.glass_tint, dark, dp, Live::default());
+                let tw = renderer.measure(sim_lbl, 11.2 * dp, sim_w - 6.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, sim_lbl, sr.x + (sim_w - tw) * 0.5, sr.y + 21.5 * dp, 11.2 * dp, sim_w - 6.0, pal.text, Weight::Bold);
+            }
+            self.hits.push(HitBox { rect: sr, action: Action::ToggleTariffSim });
+            rx -= 7.0 * dp;
 
             let bx = map_rect.x + map_rect.w - 46.0 * dp;
             let mut by = map_rect.y + map_rect.h - 42.0 * dp;
@@ -3199,6 +3255,22 @@ impl JakApp {
             add_hud_pill(theme_lbl, 68.0 * dp, Action::ToggleTheme);
             let db_lbl = if self.db_checking { "DB…" } else { "DB" };
             add_hud_pill(db_lbl, 44.0 * dp, Action::ToggleDbModal);
+            let sim_w = if use_2027 && !cutover_live { 74.0 * dp } else { 60.0 * dp };
+            rx -= sim_w;
+            let sr = Rect::new(rx, hud_y, sim_w, 34.0 * dp);
+            let d_lbl = if use_2027 && !cutover_live { "✓ Sim 2027" } else { sim_lbl };
+            if use_2027 {
+                let bg = if cutover_live { Rgba::hex(0x059669) } else { Rgba::hex(0xD97706) };
+                ui_batch.rect(sr, bg, sr.h * 0.5);
+                let tw = renderer.measure(d_lbl, 11.0 * dp, sim_w - 8.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, d_lbl, sr.x + (sim_w - tw) * 0.5, sr.y + 21.5 * dp, 11.0 * dp, sim_w - 8.0, Rgba::hex(0xFFFFFF), Weight::Bold);
+            } else {
+                ui_batch.glass(sr, sr.h * 0.5, pal.glass_tint, dark, dp, Live::default());
+                let tw = renderer.measure(d_lbl, 11.2 * dp, sim_w - 8.0, Weight::Bold);
+                renderer.text(gl, &mut ui_batch, d_lbl, sr.x + (sim_w - tw) * 0.5, sr.y + 21.5 * dp, 11.2 * dp, sim_w - 8.0, pal.text, Weight::Bold);
+            }
+            self.hits.push(HitBox { rect: sr, action: Action::ToggleTariffSim });
+            rx -= 7.0 * dp;
         }
 
         // 5b. Persistent Saved Trip Voice Guidance Banner (Step-by-step Walk + Bus/Train + Delete when Done)
@@ -3375,7 +3447,15 @@ impl JakApp {
                                 }
                             }
                             if opt.walk_end.is_some() { timeline_h += 21.0 * dp; }
-                            if opt.fare_note.is_some() { timeline_h += 18.0 * dp; }
+                            if let Some(note) = &opt.fare_note {
+                                let n_lines = wrap_lines(renderer, note, 9.5 * dp, text_w - 14.0 * dp, Weight::Regular);
+                                let is_sim_note = note.starts_with("Sim 2 Jan 2027") || note.starts_with("Tarif 2027");
+                                if is_sim_note {
+                                    timeline_h += n_lines.len() as f32 * 13.0 * dp + 14.0 * dp;
+                                } else {
+                                    timeline_h += n_lines.len() as f32 * 13.5 * dp + 6.0 * dp;
+                                }
+                            }
                             // Room for the "Save & Start Guidance (Voice)" / "Saved Trip Active • Delete" action bar
                             timeline_h += 38.0 * dp;
                             bh += timeline_h + 6.0 * dp;
@@ -3576,8 +3656,31 @@ impl JakApp {
                                     iy += 21.0 * dp;
                                 }
                                 if let Some(note) = &opt.fare_note {
-                                    renderer.text(gl, &mut ui_batch, note, tx0, iy + 10.0 * dp, 9.5 * dp, text_w, pal.green_text, Weight::Regular);
-                                    iy += 18.0 * dp;
+                                    let n_lines = wrap_lines(renderer, note, 9.5 * dp, text_w - 14.0 * dp, Weight::Regular);
+                                    let is_sim_note = note.starts_with("Sim 2 Jan 2027") || note.starts_with("Tarif 2027");
+                                    if is_sim_note {
+                                        let box_h = n_lines.len() as f32 * 13.0 * dp + 10.0 * dp;
+                                        let nr = Rect::new(tx0, iy, text_w, box_h);
+                                        let is_saving = note.contains("Hemat ") || note.contains("Sama ");
+                                        let (nbg, nfg, nbd) = if is_saving {
+                                            (pal.green_bg, pal.green_text, Rgba::hex(0x059669).with_alpha(0.45))
+                                        } else {
+                                            (pal.amber_bg, pal.amber_text, Rgba::hex(0xD97706).with_alpha(0.55))
+                                        };
+                                        draw_clipped_card(&mut ui_batch, nr, 8.0 * dp, nbg, Some(nbd), 1.0 * dp);
+                                        let mut ny = nr.y + 13.0 * dp;
+                                        for nl in &n_lines {
+                                            renderer.text(gl, &mut ui_batch, nl, nr.x + 7.0 * dp, ny, 9.5 * dp, text_w - 14.0 * dp, nfg, Weight::Bold);
+                                            ny += 13.0 * dp;
+                                        }
+                                        iy += box_h + 4.0 * dp;
+                                    } else {
+                                        for nl in &n_lines {
+                                            renderer.text(gl, &mut ui_batch, nl, tx0, iy + 10.0 * dp, 9.5 * dp, text_w, pal.green_text, Weight::Regular);
+                                            iy += 13.5 * dp;
+                                        }
+                                        iy += 6.0 * dp;
+                                    }
                                 }
                                 // Prominent Save & Start Voice Guidance / Delete Saved Trip bar
                                 let btn_y = iy + 6.0 * dp;

@@ -175,6 +175,295 @@ pub fn stop_type_label(mode: &str, is_brt: bool) -> &'static str {
     }
 }
 
+/// Official effective timestamp for the new DKI Jakarta / JakLingko 2027 tariff policy:
+/// 2 January 2027 00:00:00 WIB (2027-01-01T17:00:00Z).
+pub const JAN_2_2027_WIB_UNIX_SEC: i64 = 1_798_822_800;
+
+/// Tariff policy selector: automatic date cutover on 2 Jan 2027, legacy 2026, or interactive 2027 simulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TariffMode {
+    /// Automatically uses 2026 fares before 2 Jan 2027 00:00 WIB, and 2027 fares on/after 2 Jan 2027.
+    #[default]
+    Auto,
+    /// Legacy 2026 TransJakarta / JakLingko tariff (Rp 3,500 BRT/Non-BRT, Rp 0 Mikrotrans).
+    Tariff2026,
+    /// New 2 January 2027 TransJakarta / JakLingko tariff simulation (Rp 2k Mikro, Rp 5k TJ 3h cap, Rp 10k Transjabodetabek / Multimodal Rp 2,500 + 250/km cap Rp 10k).
+    Tariff2027,
+}
+
+impl TariffMode {
+    pub fn is_2027_cutover_reached() -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        now >= JAN_2_2027_WIB_UNIX_SEC
+    }
+
+    pub fn is_2027_effective(self) -> bool {
+        match self {
+            Self::Tariff2026 => false,
+            Self::Tariff2027 => true,
+            Self::Auto => Self::is_2027_cutover_reached(),
+        }
+    }
+}
+
+/// Official 2 January 2027 JakLingko / TransJakarta fare breakdown (exact parity with jaklingkoindonesia.co.id/simulasi-tarif).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Tariff2027Summary {
+    pub net_fare_idr: i64,
+    pub normal_fare_idr: i64,
+    pub tap_out_total_idr: i64,
+    pub cashback_idr: i64,
+    pub savings_idr: i64,
+    pub total_km: i32,
+    pub scheme_label: String,
+    pub breakdown_note: String,
+}
+
+fn fmt_idr_dot(amount: i64) -> String {
+    let neg = amount < 0;
+    let s = amount.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    let rev: String = out.chars().rev().collect();
+    if neg { format!("-Rp {rev}") } else { format!("Rp {rev}") }
+}
+
+/// Classify a TransJakarta leg under the official 2 Jan 2027 tariff catalog.
+/// Returns `(single_fare_idr, is_eligible_for_jaklingko_cap, label)`.
+pub fn tj_2027_tier(route_short: &str, category: &str) -> (i64, bool, &'static str) {
+    let r = route_short.trim().to_ascii_uppercase();
+    // Bus Wisata (free, non-integrated)
+    if r.starts_with("BW") || category.eq_ignore_ascii_case("Bus Wisata") {
+        return (0, false, "Bus Wisata");
+    }
+    // Transbandara (non-integrated)
+    if r == "SH1" {
+        return (5_000, false, "Transbandara");
+    }
+    if r == "SH2" || r.starts_with("SH") {
+        return (15_000, false, "Transbandara");
+    }
+    // Royaltrans (non-integrated)
+    if matches!(r.as_str(), "S14" | "S14R") {
+        return (35_000, false, "Royaltrans");
+    }
+    if matches!(
+        r.as_str(),
+        "1K" | "1T" | "6P" | "B13" | "B14" | "D31" | "D32" | "S12" | "S12R" | "S31" | "S31R"
+    ) || category.eq_ignore_ascii_case("Royaltrans")
+    {
+        return (20_000, false, "Royaltrans");
+    }
+    // Mikrotrans / JakLingko (Rp 2,000, eligible for 3h Intramoda & Multimoda!)
+    if r.starts_with("JAK.") || r.starts_with("JAK ") || category.eq_ignore_ascii_case("Mikrotrans") {
+        return (2_000, true, "Mikrotrans");
+    }
+    // Transjabodetabek (Rp 10,000, eligible for 3h Intramoda & Multimoda!)
+    if matches!(
+        r.as_str(),
+        "B11" | "B21" | "B25" | "B41" | "B51" | "D11" | "D21" | "D41"
+            | "P11" | "S11" | "S21" | "S22" | "S61" | "T11" | "T12" | "T31"
+    ) || category.eq_ignore_ascii_case("Transjabodetabek")
+    {
+        return (10_000, true, "Transjabodetabek");
+    }
+    // TransJakarta BRT & Non-BRT / Metrotrans / Integrasi (Rp 5,000, eligible!)
+    (5_000, true, if category == "BRT" { "TJ BRT" } else { "TJ Non-BRT" })
+}
+
+fn polyline_km(coords: &[[f64; 2]], board: [f64; 2], alight: [f64; 2]) -> f64 {
+    if coords.len() >= 2 {
+        let mut total_m = 0.0;
+        for w in coords.windows(2) {
+            total_m += haversine_m(w[0][1], w[0][0], w[1][1], w[1][0]);
+        }
+        if total_m > 10.0 {
+            return total_m / 1000.0;
+        }
+    }
+    haversine_m(board[1], board[0], alight[1], alight[0]) * 1.15 / 1000.0
+}
+
+/// Official 2 January 2027 JakLingko & TransJakarta fare simulator (exact parity with
+/// `calculateSimulation()` at https://jaklingkoindonesia.co.id/simulasi-tarif).
+pub fn compute_tariff_2027(legs: &[RouteLeg]) -> Tariff2027Summary {
+    struct Journey {
+        operators: HashSet<&'static str>,
+        max_tj_tier: i64,
+        eligible_legs: usize,
+        total_km: f64,
+        paid_so_far: i64,
+        cashback: i64,
+        last_op: &'static str,
+    }
+
+    let mut journeys: Vec<Journey> = Vec::new();
+    let mut normal_total = 0i64;
+    let mut excluded_total = 0i64;
+    let mut has_non_jaklingko_rail = false;
+    let mut has_excluded_tj = false;
+    let mut total_eligible_km = 0.0f64;
+
+    for leg in legs {
+        let km = if leg.dist_km > 0.01 {
+            leg.dist_km
+        } else {
+            polyline_km(&leg.coords, leg.board_coord, leg.alight_coord)
+        };
+        let (op, single_fare, eligible) = match leg.mode.as_str() {
+            "tj" => {
+                let (f, el, _) = tj_2027_tier(&leg.route, &leg.category);
+                if !el {
+                    has_excluded_tj = true;
+                }
+                ("tj", f, el)
+            }
+            "mrt" => ("mrt", estimate_rail_fare("mrt", leg.num_stops, km), true),
+            "lrt_j" => ("lrt", 5_000, true),
+            other => {
+                has_non_jaklingko_rail = true;
+                (
+                    "other",
+                    estimate_rail_fare(other, leg.num_stops, km),
+                    false,
+                )
+            }
+        };
+
+        normal_total += single_fare;
+        if !eligible {
+            excluded_total += single_fare;
+            continue;
+        }
+
+        let need_new_journey = match journeys.last() {
+            None => true,
+            Some(prev) => prev.last_op == op && (op == "mrt" || op == "lrt"),
+        };
+        if need_new_journey {
+            journeys.push(Journey {
+                operators: HashSet::new(),
+                max_tj_tier: 0,
+                eligible_legs: 0,
+                total_km: 0.0,
+                paid_so_far: 0,
+                cashback: 0,
+                last_op: op,
+            });
+        }
+
+        let j = journeys.last_mut().unwrap();
+        j.eligible_legs += 1;
+        j.operators.insert(op);
+        j.last_op = op;
+        j.total_km += km;
+        total_eligible_km += km;
+        if op == "tj" && single_fare > j.max_tj_tier {
+            j.max_tj_tier = single_fare;
+        }
+
+        if j.operators.len() == 1 {
+            if op == "tj" {
+                let tap = (j.max_tj_tier - j.paid_so_far).max(0);
+                j.paid_so_far += tap;
+            } else {
+                j.paid_so_far += single_fare;
+            }
+        } else {
+            let km_int = j.total_km.round().max(1.0) as i64;
+            let integrated = (2_500 + km_int * 250).min(10_000);
+            let net_paid = j.paid_so_far - j.cashback;
+            if integrated > net_paid {
+                let tap = integrated - net_paid;
+                j.paid_so_far += tap;
+            } else {
+                j.cashback = (j.paid_so_far - integrated).max(0);
+            }
+        }
+    }
+
+    let mut tap_out_total = excluded_total;
+    let mut cashback_total = 0i64;
+    let mut has_multimodal = false;
+    let mut has_intramoda = false;
+    let mut max_tj_cap = 0i64;
+    for j in &journeys {
+        tap_out_total += j.paid_so_far;
+        cashback_total += j.cashback;
+        if j.operators.len() >= 2 {
+            has_multimodal = true;
+        } else if j.operators.contains("tj") && j.eligible_legs >= 2 {
+            has_intramoda = true;
+            max_tj_cap = max_tj_cap.max(j.max_tj_tier);
+        }
+    }
+
+    let net_fare = (tap_out_total - cashback_total).max(0);
+    let savings = (normal_total - net_fare).max(0);
+    let total_km_i = total_eligible_km.round() as i32;
+
+    let scheme_label = if has_multimodal && has_intramoda {
+        "Integrasi & Intramoda".to_string()
+    } else if has_multimodal {
+        "Integrasi Multimoda".to_string()
+    } else if has_intramoda {
+        "Intramoda TJ (3 Jam)".to_string()
+    } else if journeys.is_empty() && excluded_total > 0 {
+        "Tarif Reguler Terpisah".to_string()
+    } else {
+        "Single Moda".to_string()
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if has_multimodal {
+        let km_int = total_km_i.max(1) as i64;
+        let integ = (2_500 + km_int * 250).min(10_000);
+        if integ >= 10_000 {
+            parts.push(format!("Multimoda {km_int} km (cap Rp 10.000 / 3 jam)"));
+        } else {
+            parts.push(format!("Multimoda {km_int} km: Rp 2.500 + {km_int}×250 = {}", fmt_idr_dot(integ)));
+        }
+        if cashback_total > 0 {
+            parts.push(format!("Cashback {}", fmt_idr_dot(cashback_total)));
+        }
+    } else if has_intramoda {
+        parts.push(format!("Intramoda TJ 3 jam (cap {})", fmt_idr_dot(max_tj_cap)));
+    } else if let Some(l0) = legs.first() {
+        if l0.mode == "tj" {
+            let (f, _, lbl) = tj_2027_tier(&l0.route, &l0.category);
+            parts.push(format!("{lbl} {}", fmt_idr_dot(f)));
+        } else {
+            parts.push(format!("Single Moda {}", fmt_idr_dot(net_fare)));
+        }
+    }
+    if has_non_jaklingko_rail {
+        parts.push("KRL/LRT JB/KA Bandara terpisah".to_string());
+    }
+    if has_excluded_tj {
+        parts.push("Royaltrans/Bandara non-integrasi".to_string());
+    }
+
+    Tariff2027Summary {
+        net_fare_idr: net_fare,
+        normal_fare_idr: normal_total,
+        tap_out_total_idr: tap_out_total,
+        cashback_idr: cashback_total,
+        savings_idr: savings,
+        total_km: total_km_i,
+        scheme_label,
+        breakdown_note: parts.join(" • "),
+    }
+}
+
 pub fn estimate_rail_fare(mode: &str, num_stops: usize, dist_km: f64) -> i64 {
     match mode {
         "mrt" => (3000 + (num_stops.saturating_sub(1) as i64) * 1000).clamp(3000, 14000),
@@ -310,6 +599,9 @@ pub struct RouteLeg {
     /// Parallel active routes that directly serve the exact same board_stop -> alight_stop segment.
     #[serde(default)]
     pub alt_routes: Vec<String>,
+    /// Approximate route distance along GTFS shape in km (used for official 2027 JakLingko multimodal fare).
+    #[serde(default)]
+    pub dist_km: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -433,10 +725,68 @@ pub struct RouteOption {
     pub est_total_min: i32,
     pub est_fare_idr: i64,
     pub fare_note: Option<String>,
+    /// Legacy 2026 estimated fare (kept alongside 2027 for instant zero-latency simulator toggling).
+    #[serde(default)]
+    pub fare_2026_idr: i64,
+    /// Legacy 2026 fare note.
+    #[serde(default)]
+    pub fare_2026_note: Option<String>,
+    /// New 2 January 2027 official JakLingko/TransJakarta net fare.
+    #[serde(default)]
+    pub fare_2027_idr: i64,
+    /// Detailed 2 January 2027 tariff calculation breakdown.
+    #[serde(default)]
+    pub fare_2027: Option<Tariff2027Summary>,
     pub walk_start: Option<WalkSegment>,
     pub legs: Vec<RouteLeg>,
     pub transfers_detail: Vec<TransferDetail>,
     pub walk_end: Option<WalkSegment>,
+}
+
+impl RouteOption {
+    /// Ensure both 2026 and 2027 fare fields are populated (supports restored pre-v0.3.9 routes seamlessly!)
+    /// and switch `est_fare_idr` + `fare_note` to the requested tariff regime in 0 ms.
+    pub fn apply_tariff_mode(&mut self, use_2027: bool) {
+        if self.fare_2026_idr == 0 && !self.legs.is_empty() && self.fare_2027.is_none() {
+            self.fare_2026_idr = self.est_fare_idr;
+            self.fare_2026_note = self.fare_note.clone();
+        }
+        let s27 = self
+            .fare_2027
+            .clone()
+            .unwrap_or_else(|| compute_tariff_2027(&self.legs));
+        self.fare_2027_idr = s27.net_fare_idr;
+        self.fare_2027 = Some(s27.clone());
+
+        if use_2027 {
+            self.est_fare_idr = s27.net_fare_idr;
+            let diff = s27.net_fare_idr - self.fare_2026_idr;
+            let cmp = if diff > 0 {
+                format!("+{} vs 2026 ({})", fmt_idr_dot(diff), fmt_idr_dot(self.fare_2026_idr))
+            } else if diff < 0 {
+                format!("Hemat {} vs 2026 ({})", fmt_idr_dot(-diff), fmt_idr_dot(self.fare_2026_idr))
+            } else {
+                format!("Sama vs 2026 ({})", fmt_idr_dot(self.fare_2026_idr))
+            };
+            let prefix = if TariffMode::is_2027_cutover_reached() {
+                "Tarif 2027"
+            } else {
+                "Sim 2 Jan 2027"
+            };
+            self.fare_note = Some(format!("{prefix} • {} • {cmp}", s27.breakdown_note));
+        } else {
+            self.est_fare_idr = self.fare_2026_idr;
+            self.fare_note = self.fare_2026_note.clone();
+        }
+    }
+}
+
+impl RouteResponse {
+    pub fn apply_tariff_mode(&mut self, use_2027: bool) {
+        for opt in &mut self.options {
+            opt.apply_tariff_mode(use_2027);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -481,6 +831,8 @@ pub struct RouteQueryOptions {
     pub prefer_seat: bool,
     /// Street routing profile for first-mile / last-mile access legs (Auto, Walk, RideNoToll, DriveToll).
     pub access_profile: AccessProfile,
+    /// Tariff regime (Auto = switches automatically on 2 Jan 2027 00:00 WIB; or force 2026 / Sim 2027).
+    pub tariff_mode: TariffMode,
 }
 
 #[derive(Clone, Debug)]
@@ -2168,8 +2520,8 @@ impl TransitRouter {
                         }
                     }
 
-                    let dist_km = haversine_m(bs.lat, bs.lon, as_.lat, as_.lon) * 1.15 / 1000.0;
                     let coords = self.slice_trip_shape(&tid, b_idx, a_idx);
+                    let dist_km = polyline_km(&coords, [bs.lon, bs.lat], [as_.lon, as_.lat]);
                     legs.push(RouteLeg {
                         route: route.short_name.clone(),
                         route_name: route.long_name.clone(),
@@ -2189,6 +2541,7 @@ impl TransitRouter {
                         alight_coord: [as_.lon, as_.lat],
                         board_stop_seq: b_idx + 1,
                         alt_routes: Vec::new(),
+                        dist_km,
                     });
                     leg_sids.push((board_sid, alight_sid));
                     leg_dists.push(dist_km);
@@ -2278,12 +2631,20 @@ impl TransitRouter {
             None
         };
 
+        let fare_2026_note = if notes.is_empty() { None } else { Some(notes.join(" ")) };
+        let summary_2027 = compute_tariff_2027(&legs);
+        let fare_2027_idr = summary_2027.net_fare_idr;
+
         Some(RouteOption {
             option: 1,
             transfers: legs.len().saturating_sub(1),
             est_total_min: ((total_sec as f64) / 60.0).round().max(1.0) as i32,
             est_fare_idr: est_fare,
-            fare_note: if notes.is_empty() { None } else { Some(notes.join(" ")) },
+            fare_note: fare_2026_note.clone(),
+            fare_2026_idr: est_fare,
+            fare_2026_note,
+            fare_2027_idr,
+            fare_2027: Some(summary_2027),
             walk_start,
             legs,
             transfers_detail,
@@ -2785,13 +3146,16 @@ impl TransitRouter {
             ((best_raw_min as f64) * 1.65).max(best_raw_min as f64 + 45.0) as i32
         };
 
-        for (_, j) in all_cands {
+        let use_2027_tariff = opts.tariff_mode.is_2027_effective();
+        let base_fare_ref = if use_2027_tariff { 5_000 } else { 3_500 };
+        for (_, mut j) in all_cands {
+            j.apply_tariff_mode(use_2027_tariff);
             // Reject nonsensical detours (>1.65x fastest or >+45 min over fastest)
             if j.est_total_min > max_sane_min && by_sig.len() >= 2 {
                 continue;
             }
             let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
-            let extra_fare_units = ((j.est_fare_idr - 3500).max(0) as f64) / 3500.0;
+            let extra_fare_units = ((j.est_fare_idr - base_fare_ref).max(0) as f64) / (base_fare_ref as f64);
             // Apply strictly monotonic walk reluctance for pedestrian legs (including `Auto` up to 2.5 km,
             // preventing a 1512 m walk from getting a cheaper motorized penalty than a 101 m door-to-door
             // Metrotrans drop-off!), and a light distance tiebreaker for explicit Ride/Drive or >2.5 km AMARI legs.
@@ -3183,23 +3547,38 @@ impl TransitRouter {
             let walk_start = segs[0].options[plan[0].min(segs[0].options.len() - 1)].walk_start.clone();
             let last_i = segs.len() - 1;
             let walk_end = segs[last_i].options[plan[last_i].min(segs[last_i].options.len() - 1)].walk_end.clone();
-
-            RouteOption {
+            let total_fare_2026: i64 = segs
+                .iter()
+                .enumerate()
+                .map(|(si, seg)| {
+                    let o = &seg.options[plan[si].min(seg.options.len() - 1)];
+                    if o.fare_2026_idr > 0 { o.fare_2026_idr } else { o.est_fare_idr }
+                })
+                .sum();
+            let fare_2026_note = Some(format!(
+                "Multi-stop ({} segments: {}). Est. total {}.",
+                segs.len(),
+                wp_names.join(" → "),
+                fmt_idr_dot(total_fare_2026)
+            ));
+            let s27 = compute_tariff_2027(&legs);
+            let mut stitched = RouteOption {
                 option: 1,
                 transfers: legs.len().saturating_sub(1),
                 est_total_min: total_min,
                 est_fare_idr: total_fare,
-                fare_note: Some(format!(
-                    "Multi-stop ({} segments: {}). Est. total Rp {}.",
-                    segs.len(),
-                    wp_names.join(" → "),
-                    total_fare
-                )),
+                fare_note: fare_2026_note.clone(),
+                fare_2026_idr: total_fare_2026,
+                fare_2026_note,
+                fare_2027_idr: s27.net_fare_idr,
+                fare_2027: Some(s27),
                 walk_start,
                 legs,
                 transfers_detail,
                 walk_end,
-            }
+            };
+            stitched.apply_tariff_mode(opts.tariff_mode.is_2027_effective());
+            stitched
         };
 
         let mut all_opts: Vec<RouteOption> = Vec::new();
@@ -3609,5 +3988,104 @@ mod tests {
             o.legs.iter().any(|l| l.route == "6D") && o.transfers <= 1
         });
         assert!(has_6d_single_transfer, "Expected 1-transfer T31 -> 6D Metrotrans option for Lotte Mall Jakarta!");
+    }
+
+    #[test]
+    fn official_jan_2_2027_tariff_simulator_parity() {
+        let mk_leg = |mode: &str, route: &str, category: &str, num_stops: usize, dist_km: f64| RouteLeg {
+            route: route.to_string(),
+            route_name: String::new(),
+            category: category.to_string(),
+            mode: mode.to_string(),
+            color: String::new(),
+            headsign: String::new(),
+            board_stop: "A".to_string(),
+            alight_stop: "B".to_string(),
+            board_stop_type: String::new(),
+            alight_stop_type: String::new(),
+            num_stops,
+            est_ride_min: 15,
+            fare_idr: 3500,
+            coords: vec![],
+            board_coord: [106.82, -6.20],
+            alight_coord: [106.82, -6.22],
+            board_stop_seq: 1,
+            alt_routes: vec![],
+            dist_km,
+        };
+
+        // 1. Mikrotrans alone -> Rp 2,000
+        let s = compute_tariff_2027(&[mk_leg("tj", "JAK.48A", "Mikrotrans", 6, 3.2)]);
+        assert_eq!(s.net_fare_idr, 2_000);
+
+        // 2. Mikrotrans -> TJ BRT -> 3h intramoda cap Rp 5,000
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "JAK.48A", "Mikrotrans", 5, 3.0),
+            mk_leg("tj", "9A", "BRT", 6, 8.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 5_000);
+        assert_eq!(s.savings_idr, 2_000);
+
+        // 3. BRT -> Non-BRT/Metrotrans (9A -> 6D) -> 3h intramoda cap Rp 5,000 (was Rp 7,000 in 2026!)
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "9A", "BRT", 5, 6.0),
+            mk_leg("tj", "6D", "Angkutan Umum Integrasi", 8, 5.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 5_000);
+        assert_eq!(s.savings_idr, 5_000);
+
+        // 4. Transjabodetabek (T31) + Metrotrans (6D) -> 3h intramoda cap Rp 10,000
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "T31", "Transjabodetabek", 16, 26.0),
+            mk_leg("tj", "6D", "Angkutan Umum Integrasi", 12, 5.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 10_000);
+        assert_eq!(s.savings_idr, 5_000);
+
+        // 5. Multimodal: Mikrotrans (3 km) + MRT (7 km) = 10 km -> 2,500 + 10*250 = Rp 5,000
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "JAK.01", "Mikrotrans", 5, 3.0),
+            mk_leg("mrt", "MRT-NS", "MRT", 5, 7.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 5_000);
+
+        // 6. Multimodal long-distance: T31 (26 km) + MRT (8 km) = 34 km -> capped at Rp 10,000
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "T31", "Transjabodetabek", 16, 26.0),
+            mk_leg("mrt", "MRT-NS", "MRT", 6, 8.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 10_000);
+
+        // 7. Multimodal cashback: MRT (12 stops = Rp 14,000, 10 km) + TJ (4 km) = 14 km -> Rp 6,000 + Rp 8,000 cashback!
+        let s = compute_tariff_2027(&[
+            mk_leg("mrt", "MRT-NS", "MRT", 12, 10.0),
+            mk_leg("tj", "1", "BRT", 4, 4.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 6_000);
+        assert_eq!(s.cashback_idr, 8_000);
+
+        // 8. Royaltrans excluded from JakLingko cap (separate Rp 20,000)
+        let s = compute_tariff_2027(&[
+            mk_leg("tj", "1K", "Royaltrans", 8, 18.0),
+            mk_leg("tj", "1", "BRT", 4, 3.0),
+        ]);
+        assert_eq!(s.net_fare_idr, 25_000);
+
+        // 9. Verify real Lotte Mall route in 2027 Sim mode
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if db.exists() {
+            let router = TransitRouter::open(db).expect("load db");
+            let opts27 = RouteQueryOptions {
+                time_str: Some("13:30".to_string()),
+                tariff_mode: TariffMode::Tariff2027,
+                ..Default::default()
+            };
+            let res = router.find_route("Tokyo Riverside Selatan", "Lotte Mall Jakarta", &opts27);
+            assert_eq!(res.status, "ok");
+            for o in &res.options {
+                println!("  [2027] Opt {}: {}m Rp{} (2026: Rp{}) | {:?}", o.option, o.est_total_min, o.est_fare_idr, o.fare_2026_idr, o.fare_note);
+                assert_eq!(o.est_fare_idr, 10_000, "T31 + any TJ combo under 2027 tariff must cap at Rp 10,000!");
+            }
+        }
     }
 }
