@@ -12,8 +12,8 @@ android {
         applicationId = "dev.jakoffline.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.3.9"
+        versionCode = 15
+        versionName = "0.3.10"
         ndk {
             abiFilters += "arm64-v8a"
         }

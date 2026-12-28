@@ -2860,6 +2860,58 @@ impl TransitRouter {
             }
         }
 
+        // 2027 Intra-City Budget Pass:
+        // Under the 2 Jan 2027 tariff, Transjabodetabek lines (T31, T11, S61, B11, D11, etc.) cost
+        // Rp 10,000 flat even for stops inside Jakarta, whereas intra-city BRT/Non-BRT lines (e.g. 1A
+        // at Pantai Maju / Food Street / The Violin) cost only Rp 5,000 (half price!).
+        // Because time-minimizing RAPTOR lets a faster Rp 10,000 Transjabodetabek trunk overwrite slower
+        // Rp 5,000 intra-city arrival labels, run one fast budget pass excluding Rp 10k+ TJ routes with
+        // a widened non-BRT walk radius (1.6 km, or 2.2 km in Cheaper mode) so users near a boundary
+        // (e.g. between Simpang Empat and Pantai Maju) always see the Rp 5,000 intra-city option!
+        let use_2027_tariff = opts.tariff_mode.is_2027_effective();
+        if use_2027_tariff && !all_cands.is_empty() {
+            let has_expensive_tj = all_cands.iter().any(|(_, o)| {
+                o.legs.iter().any(|l| l.mode == "tj" && tj_2027_tier(&l.route, &l.category).0 >= 10_000)
+            });
+            if has_expensive_tj {
+                let budget_trips: HashMap<String, i32> = active_trips
+                    .iter()
+                    .filter(|(tid, _)| {
+                        self.trips
+                            .get(*tid)
+                            .and_then(|t| self.routes.get(&t.route_id))
+                            .map(|r| !(r.mode == "tj" && tj_2027_tier(&r.short_name, &r.category).0 >= 10_000))
+                            .unwrap_or(true)
+                    })
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                if !budget_trips.is_empty() {
+                    let budget_radius = if opts.preference == "cheapest" { 2200.0 } else { 1600.0 };
+                    let mut budget_orig = orig_seeds.clone();
+                    for (sid, seed) in self.seeds_around_wide(orig_coord[1], orig_coord[0], budget_radius) {
+                        budget_orig.entry(sid).or_insert(seed);
+                    }
+                    let mut budget_dest = dest_seeds.clone();
+                    for (sid, seed) in self.seeds_around_wide(dest_coord[1], dest_coord[0], budget_radius) {
+                        budget_dest.entry(sid).or_insert(seed);
+                    }
+                    all_cands.extend(self.run_raptor_pass(
+                        &budget_orig,
+                        &budget_dest,
+                        &budget_trips,
+                        max_tr,
+                        false,
+                        &soft_av,
+                        0.0,
+                        orig_coord,
+                        dest_coord,
+                        orig_matched.as_deref(),
+                        dest_matched.as_deref(),
+                    ));
+                }
+            }
+        }
+
         // Outer-suburb / regional hub fallback: expand radius progressively (1.8 km -> 6.5 km)
         for radius_m in [1800.0, 6500.0] {
             if !all_cands.is_empty() {
@@ -3140,18 +3192,29 @@ impl TransitRouter {
             .map(|(_, j)| j.est_total_min)
             .min()
             .unwrap_or(60);
+        let fastest_fare_2027 = all_cands
+            .iter()
+            .min_by_key(|(_, j)| j.est_total_min)
+            .map(|(_, j)| j.fare_2027_idr)
+            .unwrap_or(5_000);
         let max_sane_min = if opts.prefer_seat {
             ((best_raw_min as f64) * 1.75).max(best_raw_min as f64 + 60.0) as i32
         } else {
             ((best_raw_min as f64) * 1.65).max(best_raw_min as f64 + 45.0) as i32
         };
+        let max_budget_min = ((best_raw_min as f64) * 1.95).max(best_raw_min as f64 + 65.0) as i32;
 
-        let use_2027_tariff = opts.tariff_mode.is_2027_effective();
         let base_fare_ref = if use_2027_tariff { 5_000 } else { 3_500 };
         for (_, mut j) in all_cands {
             j.apply_tariff_mode(use_2027_tariff);
-            // Reject nonsensical detours (>1.65x fastest or >+45 min over fastest)
-            if j.est_total_min > max_sane_min && by_sig.len() >= 2 {
+            let is_much_cheaper = use_2027_tariff && j.est_fare_idr + 3_000 <= fastest_fare_2027;
+            let sane_cap = if opts.preference == "cheapest" || is_much_cheaper {
+                max_budget_min
+            } else {
+                max_sane_min
+            };
+            // Reject nonsensical detours (>1.65x fastest or >+45 min over fastest; slightly wider for 50% cheaper routes)
+            if j.est_total_min > sane_cap && by_sig.len() >= 2 {
                 continue;
             }
             let overlap_pen: f64 = j.legs.iter().filter(|l| soft_av.contains(&l.route.to_lowercase())).map(|_| 18.0).sum();
@@ -3261,6 +3324,21 @@ impl TransitRouter {
             chosen.push(j.clone());
             if chosen.len() >= 3 {
                 break;
+            }
+        }
+        // Under 2027 tariff, if all 3 chosen options cost >= Rp 10,000 (e.g. Transjabodetabek T31)
+        // while a genuinely cheaper intra-city option (<= Rp 5,000, e.g. 1A from Pantai Maju / Food Street)
+        // exists in `ranked`, guarantee that cheaper option gets slot #3 so commuters immediately see the savings!
+        if use_2027_tariff
+            && !opts.prefer_seat
+            && chosen.len() == 3
+            && chosen.iter().all(|c| c.est_fare_idr >= 10_000)
+        {
+            if let Some((_, cheap_opt)) = ranked.iter().find(|(_, j)| {
+                let combo: Vec<String> = j.legs.iter().map(|l| l.route.to_lowercase()).collect();
+                !excl.contains(&combo) && j.est_fare_idr <= 5_000 && j.est_total_min <= max_budget_min
+            }) {
+                chosen[2] = cheap_opt.clone();
             }
         }
         // Fallback fill if Pareto filtering left fewer than 3 options
@@ -4085,6 +4163,63 @@ mod tests {
             for o in &res.options {
                 println!("  [2027] Opt {}: {}m Rp{} (2026: Rp{}) | {:?}", o.option, o.est_total_min, o.est_fare_idr, o.fare_2026_idr, o.fare_note);
                 assert_eq!(o.est_fare_idr, 10_000, "T31 + any TJ combo under 2027 tariff must cap at Rp 10,000!");
+            }
+        }
+    }
+
+    #[test]
+    fn budget_2027_midpoint_simpang_empat_pantai_maju_surfaces_1a() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !db.exists() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+
+        // Midpoint between Simpang Empat 1 (T31, Rp 10k) and Pantai Maju (1A Rp 5k + T31 Rp 10k)
+        // Also test closer to Simpang Empat 1 (~450m from Simpang Empat, ~1.5km from Pantai Maju / ~850m from The Violin)
+        for (label, origin) in [
+            ("Midpoint Simpang Empat <-> Pantai Maju", "@gps:-6.090148,106.741743"),
+            ("Near Simpang Empat 1 (toward Pantai Maju)", "@gps:-6.0882,106.7360"),
+            ("Simpang Empat 1 exact", "Simpang Empat 1"),
+        ] {
+            for dest in ["Petamburan", "Balai Kota"] {
+                let normal_opts = RouteQueryOptions {
+                    time_str: Some("10:00".to_string()),
+                    tariff_mode: TariffMode::Tariff2027,
+                    ..Default::default()
+                };
+                let r_norm = router.find_route(origin, dest, &normal_opts);
+                assert_eq!(r_norm.status, "ok");
+                println!("\n=== [2027 Normal] {label} -> {dest} ===");
+                for o in &r_norm.options {
+                    let legs: Vec<String> = o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect();
+                    let w0 = o.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0);
+                    println!("  Opt {}: {}m walk0={}m Rp{} | {}", o.option, o.est_total_min, w0, o.est_fare_idr, legs.join(" -> "));
+                }
+                assert!(
+                    r_norm.options.iter().any(|o| o.est_fare_idr <= 5_000),
+                    "2027 Normal from {label} -> {dest} should surface a <=Rp 5,000 intra-city (1A) option!"
+                );
+
+                let cheap_opts = RouteQueryOptions {
+                    time_str: Some("10:00".to_string()),
+                    tariff_mode: TariffMode::Tariff2027,
+                    preference: "cheapest".to_string(),
+                    ..Default::default()
+                };
+                let r_cheap = router.find_route(origin, dest, &cheap_opts);
+                assert_eq!(r_cheap.status, "ok");
+                println!("=== [2027 Cheaper] {label} -> {dest} ===");
+                for o in &r_cheap.options {
+                    let legs: Vec<String> = o.legs.iter().map(|l| format!("{}({}->{})", l.route, l.board_stop, l.alight_stop)).collect();
+                    let w0 = o.walk_start.as_ref().map(|w| w.walk_m).unwrap_or(0);
+                    println!("  Opt {}: {}m walk0={}m Rp{} | {}", o.option, o.est_total_min, w0, o.est_fare_idr, legs.join(" -> "));
+                }
+                assert!(
+                    r_cheap.options[0].est_fare_idr <= 5_000,
+                    "2027 Cheaper Opt 1 from {label} -> {dest} must be <=Rp 5,000 (got Rp {})!",
+                    r_cheap.options[0].est_fare_idr
+                );
             }
         }
     }

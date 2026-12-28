@@ -1969,10 +1969,16 @@ impl JakApp {
                     }
                 }
                 let _ = self.ai_tx.send(AiReq::SyncFilters(f.clone()));
-                // If Cheaper filter is active, re-run RAPTOR so route ranking reflects 2027 fares too!
-                if f.cheaper && self.has_active_route() {
+                // Re-run RAPTOR when Cheaper is active OR when toggling 2027 ON while all displayed
+                // options cost >= Rp 10,000 (so intra-city Rp 5,000 alternatives like 1A vs T31 surface immediately!).
+                let all_expensive_2027 = next_2027
+                    && self
+                        .current_route
+                        .as_ref()
+                        .is_some_and(|r| !r.options.is_empty() && r.options.iter().all(|o| o.est_fare_idr >= 10_000));
+                if (f.cheaper || all_expensive_2027) && self.has_active_route() {
                     let lbl = if next_2027 {
-                        "Simulasi Tarif 2 Jan 2027 (Cheaper)"
+                        if f.cheaper { "Simulasi Tarif 2 Jan 2027 (Cheaper)" } else { "Simulasi Tarif 2 Jan 2027" }
                     } else {
                         "Tarif 2026 (Cheaper)"
                     };
