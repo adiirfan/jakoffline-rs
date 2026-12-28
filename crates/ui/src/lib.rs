@@ -502,7 +502,7 @@ impl JakApp {
         } else if llama_url.is_some() {
             "Qwen3.5-0.8B • Local".to_string()
         } else {
-            "Offline Router".to_string()
+            "Local Router".to_string()
         };
 
         let (ai_tx, ai_req_rx) = mpsc::channel::<AiReq>();
@@ -625,7 +625,7 @@ impl JakApp {
             db_prefs: init_prefs,
             db_modal_open: false,
             db_checking: false,
-            db_status_msg: "Ready (100% offline local DB)".to_string(),
+            db_status_msg: "Ready (local DB)".to_string(),
             db_last_auto_poll: Instant::now(),
             db_tx,
             db_rx,
@@ -1094,8 +1094,13 @@ impl JakApp {
                 self.center_lat = lat;
                 self.zoom = 14.5;
                 self.target_zoom = 14.5;
-                self.overlay_force_rebuild = true;
+            } else {
+                self.center_lon = 106.827;
+                self.center_lat = -6.195;
+                self.zoom = 12.2;
+                self.target_zoom = 12.2;
             }
+            self.overlay_force_rebuild = true;
             return;
         };
         let Some(opt) = res.options.get(self.selected_opt) else { return };
@@ -1163,8 +1168,8 @@ impl JakApp {
     fn welcome_message() -> ChatMsg {
         ChatMsg {
             is_user: false,
-            text: "Halo! Aku asisten transit Jakarta 100% offline (TransJakarta, MRT, LRT, KRL). Mau ke mana hari ini?\nContoh: \"dari Halte Layur ke PIK 2\" atau \"from Blok M to Manggarai\"".to_string(),
-            meta: "100% Offline • No Internet Needed".to_string(),
+            text: "Halo! Mau ke mana hari ini? (TransJakarta, MRT, LRT, KRL)\nContoh: \"dari Halte Layur ke PIK 2\" atau \"from Blok M to Manggarai\"".to_string(),
+            meta: String::new(),
             route: None,
         }
     }
@@ -1185,6 +1190,7 @@ impl JakApp {
         self.chat_scroll_y = 0.0;
         self.chat_max_scroll = 0.0;
         self.chat_auto_bottom = true;
+        self.fit_current_route();
         self.overlay_force_rebuild = true;
         self.persist_chat_history();
         let _ = self.ai_tx.send(AiReq::ClearChat);
@@ -1199,8 +1205,15 @@ impl JakApp {
         if self.chat.len() <= 1 {
             let hist_path = dir.join("chat_history.json");
             if let Ok(raw) = std::fs::read_to_string(&hist_path) {
-                if let Ok(msgs) = serde_json::from_str::<Vec<ChatMsg>>(&raw) {
+                if let Ok(mut msgs) = serde_json::from_str::<Vec<ChatMsg>>(&raw) {
                     if !msgs.is_empty() {
+                        if !msgs[0].is_user
+                            && msgs[0].route.is_none()
+                            && (msgs[0].meta.contains("Offline")
+                                || msgs[0].text.contains("100% offline"))
+                        {
+                            msgs[0] = Self::welcome_message();
+                        }
                         self.chat = msgs;
                         if let Some(last_r) = self.chat.iter().rev().find_map(|m| m.route.clone()) {
                             if last_r.status == "ok" && !last_r.options.is_empty() {
@@ -1552,12 +1565,8 @@ impl JakApp {
         let first_fix = !self.gps_live;
         self.gps_coord = Some([lon, lat]);
         self.gps_live = true;
-        if first_fix && self.current_route.is_none() && (lat > -6.6 && lat < -5.9 && lon > 106.4 && lon < 107.2) {
-            self.center_lon = lon;
-            self.center_lat = lat;
-            self.zoom = 13.8;
-            self.target_zoom = 13.8;
-            self.overlay_force_rebuild = true;
+        if first_fix && self.current_route.is_none() && (lat > -6.8 && lat < -5.8 && lon > 106.3 && lon < 107.3) {
+            self.fit_current_route();
         }
         let near = self.router.nearest_stops_at(lat, lon, 1);
         if let Some(st) = near.first() {
@@ -2523,7 +2532,7 @@ impl JakApp {
         } else {
             let live_lbl = format!(
                 "{} • {:.0}° {}",
-                if self.gps_live { "Offline GPS" } else { "Offline Nav" },
+                if self.gps_live { "GPS" } else { "Nav" },
                 hdg,
                 Self::cardinal_8(hdg)
             );
@@ -2614,7 +2623,7 @@ impl JakApp {
             let in_w = mw - pad_m * 2.0;
 
             // Header + Close button
-            renderer.text(gl, &mut ui_batch, "Offline Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
             let close_r = Rect::new(mx + mw - pad_m - 26.0 * dp, my + 12.0 * dp, 26.0 * dp, 26.0 * dp);
             ui_batch.rect(close_r, pal.surface_2, 13.0 * dp);
             ui_batch.outline(close_r, pal.border, 13.0 * dp, 1.0 * dp);
@@ -2744,7 +2753,7 @@ impl JakApp {
                 renderer.text(
                     gl,
                     &mut ui_batch,
-                    "100% offline after download • Auto-loads with 8K NEON + Medusa",
+                    "Auto-loads with 8K NEON + Medusa",
                     mx + pad_m,
                     sep_y + 116.0 * dp,
                     9.3 * dp,
@@ -3086,18 +3095,21 @@ impl JakApp {
         let mut ui_batch = Batch::new();
         renderer.capture_backdrop_over(gl, &mut ui_batch, (screen.0 as i32, screen.1 as i32), &[hud_top, zoom_box]);
 
-        let status_pill_w = if portrait { 114.0 * dp } else { 196.0 * dp };
+        let pill_txt = if portrait {
+            if self.gps_live { "GPS" } else { "No GPS" }
+        } else if self.gps_live {
+            "GPS Lock"
+        } else {
+            "Searching GPS"
+        };
+        let status_pill_w = (renderer.measure(pill_txt, 11.2 * dp, 140.0 * dp, Weight::Bold) + 36.0 * dp)
+            .clamp(62.0 * dp, 148.0 * dp);
         let status_pill = Rect::new(map_rect.x + 12.0 * dp, hud_y, status_pill_w, 34.0 * dp);
         ui_batch.glass(status_pill, status_pill.h * 0.5, pal.glass_tint, dark, dp, Live::default());
-        ui_batch.circle(status_pill.x + 14.0 * dp, status_pill.y + 17.0 * dp, 4.5 * dp, Rgba::hex(0x10B981));
-        let pill_txt = if portrait {
-            if self.gps_live { "Offline • GPS" } else { "100% Offline" }
-        } else if self.gps_live {
-            "100% Offline • GPS Lock"
-        } else {
-            "100% Offline • GPS Ready"
-        };
+        let dot_col = if self.gps_live { Rgba::hex(0x10B981) } else { Rgba::hex(0x94A3B8) };
+        ui_batch.circle(status_pill.x + 14.0 * dp, status_pill.y + 17.0 * dp, 4.5 * dp, dot_col);
         renderer.text(gl, &mut ui_batch, pill_txt, status_pill.x + 25.0 * dp, status_pill.y + 21.5 * dp, 11.2 * dp, status_pill_w - 30.0 * dp, pal.text, Weight::Bold);
+        self.hits.push(HitBox { rect: status_pill, action: Action::CenterGps });
 
         let theme_lbl = if dark { "White" } else { "AMOLED" };
         let mut rx = map_rect.x + map_rect.w - 12.0 * dp;
@@ -3213,7 +3225,7 @@ impl JakApp {
         let pad = if portrait { 14.0 * dp } else { 16.0 * dp };
         let inner_w = panel_rect.w - pad * 2.0;
 
-        let header_h = if portrait { 76.0 * dp } else { 82.0 * dp };
+        let header_h = if portrait { 70.0 * dp } else { 74.0 * dp };
         let bottom_pad = self.safe_bottom.max(self.keyboard_inset);
         let composer_h = (54.0 * dp) + bottom_pad;
         let chat_top = panel_rect.y + header_h;
@@ -3599,12 +3611,11 @@ impl JakApp {
         }
         ui_batch.line(panel_rect.x, chat_top, panel_rect.x + panel_rect.w, chat_top, 1.0 * dp, pal.border);
 
-        let hy = panel_rect.y + 12.0 * dp;
-        renderer.text(gl, &mut ui_batch, "JakOffline", panel_rect.x + pad, hy + 15.0 * dp, 17.5 * dp, inner_w, pal.text, Weight::Bold);
+        let hy = panel_rect.y + 10.0 * dp;
 
         let show_dl_badge = self.model_download_dir.is_some()
             && !self.model_downloading
-            && self.ai_badge == "Offline Router";
+            && self.ai_badge == "Local Router";
         let badge_owned: String;
         let badge_txt = if self.model_downloading {
             let pct = ((self.model_dl_bytes as f64 / self.model_dl_total.max(1) as f64) * 100.0).clamp(0.0, 100.0);
@@ -3618,7 +3629,7 @@ impl JakApp {
             self.ai_badge.as_str()
         };
         let badge_w = (renderer.measure(badge_txt, 9.8 * dp, 172.0 * dp, Weight::Bold) + 16.0 * dp).clamp(108.0 * dp, 176.0 * dp);
-        let tag_r = Rect::new(panel_rect.x + panel_rect.w - pad - badge_w, hy, badge_w, 21.0 * dp);
+        let tag_r = Rect::new(panel_rect.x + pad, hy, badge_w, 21.0 * dp);
         let (tag_bg, tag_fg) = if self.model_downloading || self.ai_thinking {
             (pal.amber_bg, pal.amber_text)
         } else if show_dl_badge {
@@ -3635,11 +3646,11 @@ impl JakApp {
             self.hits.push(HitBox { rect: tag_r, action: Action::ToggleDbModal });
         }
 
-        // Compact "Clear" button right beside the model badge whenever there is chat history or a route
+        // Compact "Clear" button right-aligned whenever there is chat history or a route
         if !self.ai_thinking && (self.chat.len() > 1 || self.current_route.is_some()) {
             let clr_lbl = "Clear";
             let clr_w = (renderer.measure(clr_lbl, 9.8 * dp, 56.0 * dp, Weight::Bold) + 16.0 * dp).clamp(44.0 * dp, 58.0 * dp);
-            let clr_r = Rect::new(tag_r.x - 6.0 * dp - clr_w, hy, clr_w, 21.0 * dp);
+            let clr_r = Rect::new(panel_rect.x + panel_rect.w - pad - clr_w, hy, clr_w, 21.0 * dp);
             ui_batch.rect(clr_r, pal.surface_2, 10.5 * dp);
             ui_batch.outline(clr_r, pal.border, 10.5 * dp, 1.0 * dp);
             let ctw = renderer.measure(clr_lbl, 9.8 * dp, clr_w - 6.0 * dp, Weight::Bold);
@@ -3666,7 +3677,7 @@ impl JakApp {
             (seat_lbl, self.filters.prefer_seat, true, Action::ToggleSeatFirst),
             (rev_lbl, self.filters.reversed && has_route, has_route, Action::ToggleReverse),
         ];
-        let py = hy + 28.0 * dp;
+        let py = hy + 26.0 * dp;
         let ph = 26.0 * dp;
         let pgap = 5.0 * dp;
         let mw = (inner_w - pgap * 4.0) / 5.0;
@@ -3736,7 +3747,7 @@ impl JakApp {
             let in_w = mw - pad_m * 2.0;
 
             // Header + Close button
-            renderer.text(gl, &mut ui_batch, "Offline Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
+            renderer.text(gl, &mut ui_batch, "Transit Database", mx + pad_m, my + 28.0 * dp, 15.0 * dp, in_w - 36.0 * dp, pal.text, Weight::Bold);
             let close_r = Rect::new(mx + mw - pad_m - 26.0 * dp, my + 12.0 * dp, 26.0 * dp, 26.0 * dp);
             ui_batch.rect(close_r, pal.surface_2, 13.0 * dp);
             ui_batch.outline(close_r, pal.border, 13.0 * dp, 1.0 * dp);
@@ -3866,7 +3877,7 @@ impl JakApp {
                 renderer.text(
                     gl,
                     &mut ui_batch,
-                    "100% offline after download • Auto-loads with 8K NEON + Medusa",
+                    "Auto-loads with 8K NEON + Medusa",
                     mx + pad_m,
                     sep_y + 116.0 * dp,
                     9.3 * dp,
