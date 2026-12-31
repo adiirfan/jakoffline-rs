@@ -347,7 +347,7 @@ impl ApplicationHandler for DesktopRunner {
                             drain_desktop_speech(app);
                             gl.finish(&view, (cfg.width, cfg.height));
                             gl.queue.present(frame);
-                            if renderer.wants_redraw() || app.needs_redraw() {
+                            if renderer.wants_redraw() || app.needs_fast_redraw() {
                                 win.request_redraw();
                             }
                         }
@@ -377,7 +377,19 @@ fn main() {
             eprintln!("Shot error: {e}");
             std::process::exit(1);
         }
-        return;
+        // Skip atexit/C++ static destructors so detached AI loader threads don't race teardown.
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            unsafe { _exit(0) }
+        }
+        #[cfg(not(unix))]
+        std::process::exit(0);
     }
 
     let event_loop = EventLoop::new().expect("event loop");

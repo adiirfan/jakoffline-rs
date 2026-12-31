@@ -1034,7 +1034,7 @@ mod ios_app {
             is_dark = gfx.app.theme() == MapTheme::AmoledBlack;
             nav_mode = gfx.app.is_nav_mode();
 
-            if gfx.app.poll_async(&gfx.gl) || gfx.app.needs_redraw() {
+            if gfx.app.poll_async(&gfx.gl) || gfx.app.needs_fast_redraw() {
                 *frames_needed = (*frames_needed).max(2);
             }
 
@@ -1054,7 +1054,7 @@ mod ios_app {
                 gfx.app.draw(&gfx.gl, &mut gfx.renderer, (pw, ph), scale as f32);
                 gfx.gl.finish(&view, (pw, ph));
                 gfx.gl.queue.present(frame);
-                if gfx.renderer.wants_redraw() || gfx.app.needs_redraw() {
+                if gfx.renderer.wants_redraw() || gfx.app.needs_fast_redraw() {
                     *frames_needed = (*frames_needed).max(2);
                 } else {
                     *frames_needed = (*frames_needed).saturating_sub(1);

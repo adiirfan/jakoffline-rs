@@ -599,7 +599,13 @@ static bool run_lm_head(JakCoreMLHandle * h, MLFeatureValue * last_hidden_fv, in
 
     [h->head_feat setHidden:head_in names:h->head_names];
     NSError * err = nil;
-    id<MLFeatureProvider> hout = [h->lm_head predictionFromFeatures:h->head_feat error:&err];
+    id<MLFeatureProvider> hout = nil;
+    @try {
+        hout = [h->lm_head predictionFromFeatures:h->head_feat error:&err];
+    } @catch (NSException * ex) {
+        COREML_LOG("lm_head exception: %s", ex.reason ? ex.reason.UTF8String : ex.name.UTF8String);
+        return false;
+    }
     if (!hout || err) {
         COREML_LOG("lm_head prediction failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
         return false;
@@ -640,7 +646,13 @@ static bool run_lm_head_medusa(
     }
     [h->head_feat setHidden:head_in names:h->head_names];
     NSError * err = nil;
-    id<MLFeatureProvider> hout = [h->lm_head_medusa predictionFromFeatures:h->head_feat error:&err];
+    id<MLFeatureProvider> hout = nil;
+    @try {
+        hout = [h->lm_head_medusa predictionFromFeatures:h->head_feat error:&err];
+    } @catch (NSException * ex) {
+        COREML_LOG("lm_head_medusa exception: %s", ex.reason ? ex.reason.UTF8String : ex.name.UTF8String);
+        return false;
+    }
     if (!hout || err) return false;
     MLFeatureValue * tok_fv = [hout featureValueForName:@"next_token"];
     MLMultiArray * tok_arr = tok_fv ? tok_fv.multiArrayValue : nil;
@@ -667,7 +679,13 @@ static bool run_lm_head_verify_batch(
     if (!h->lm_head_verify || S != h->medusa_heads + 1 || out_n < 1 || out_n > S) return false;
     [h->head_feat setHidden:hidden_fv names:h->head_names];
     NSError * err = nil;
-    id<MLFeatureProvider> hout = [h->lm_head_verify predictionFromFeatures:h->head_feat error:&err];
+    id<MLFeatureProvider> hout = nil;
+    @try {
+        hout = [h->lm_head_verify predictionFromFeatures:h->head_feat error:&err];
+    } @catch (NSException * ex) {
+        COREML_LOG("lm_head_verify exception: %s", ex.reason ? ex.reason.UTF8String : ex.name.UTF8String);
+        return false;
+    }
     if (!hout || err) return false;
     MLFeatureValue * tok_fv = [hout featureValueForName:@"next_token"];
     MLMultiArray * tok_arr = tok_fv ? tok_fv.multiArrayValue : nil;
@@ -986,9 +1004,16 @@ static bool step_batch_raw(
                                convPick:bb.fv_conv_pick
                                   names:fnames];
                 NSError * err = nil;
-                id<MLFeatureProvider> out = [h->chunks[c][slot] predictionFromFeatures:h->body_feat
-                                                                            usingState:(MLState *) h->kv_states[c]
-                                                                                 error:&err];
+                id<MLFeatureProvider> out = nil;
+                @try {
+                    out = [h->chunks[c][slot] predictionFromFeatures:h->body_feat
+                                                           usingState:(MLState *) h->kv_states[c]
+                                                                error:&err];
+                } @catch (NSException * ex) {
+                    COREML_LOG("chunk %d slot %d exception at pos %d: %s",
+                               c, slot, pos, ex.reason ? ex.reason.UTF8String : ex.name.UTF8String);
+                    return false;
+                }
                 if (!out || err) {
                     COREML_LOG("chunk %d slot %d (S=%d, valid=%d) failed at pos %d: %s",
                                c, slot, S, valid_len, pos, err ? err.localizedDescription.UTF8String : "unknown");
@@ -1315,88 +1340,71 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                 return nullptr;
             }
 
-            // 3. Load multifunction MLKV body chunks + 16K SRAM-resident lm_head IN PARALLEL (3x faster warm launch!)
+            // 3. Load multifunction MLKV body chunks + 16K SRAM-resident lm_head SEQUENTIALLY
+            //    to avoid 8x concurrent `aned` MIL compilation contention & RAM spikes on iOS!
             const char * names[kMaxChunks] = {"chunk_a", "chunk_b", "chunk_c", "chunk_d"};
             const int n_req = (int) req_sizes.size();
             MLModel * __strong loaded_models[kMaxChunks][kMaxBatchSlots] = {};
-            __block MLModel * loaded_head = nil;
-            __block MLModel * loaded_medusa = nil;
-            __block MLModel * loaded_verify = nil;
+            MLModel * loaded_head = nil;
+            MLModel * loaded_medusa = nil;
+            MLModel * loaded_verify = nil;
             const int mh_count = h->medusa_heads;
-            dispatch_group_t grp = dispatch_group_create();
-            dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
 
+            auto load_ml_model = [](const std::string & mlc, const char * fn_c, const char * label) -> MLModel * {
+                @autoreleasepool {
+                    auto t_l0 = std::chrono::steady_clock::now();
+                    NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mlc.c_str()]];
+                    MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
+                    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                    if (fn_c && fn_c[0] != '\0') {
+                        cfg.functionName = [NSString stringWithUTF8String:fn_c];
+                    }
+                    NSError * err = nil;
+                    MLModel * model = nil;
+                    @try {
+                        model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+                    } @catch (NSException * ex) {
+                        COREML_LOG("Model %s (%s) exception: %s",
+                                   label, fn_c ? fn_c : "default",
+                                   ex.reason ? ex.reason.UTF8String : ex.name.UTF8String);
+                        return nil;
+                    }
+                    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l0).count();
+                    if (!model || err) {
+                        COREML_LOG("Model %s (%s) load error (%.0f ms): %s",
+                                   label, fn_c ? fn_c : "default", ms,
+                                   err ? err.localizedDescription.UTF8String : "unknown");
+                        return nil;
+                    }
+                    COREML_LOG("loaded %s (%s) in %.0f ms", label, fn_c ? fn_c : "default", ms);
+                    return model;
+                }
+            };
+
+            // Load slot 0 (`decode_s1`) + primary `lm_head` first; fail fast if core model is broken.
             for (int si = 0; si < n_req; ++si) {
                 int S = req_sizes[(size_t) si];
                 std::string fn = (S == 1) ? "decode_s1" : ("prefill_s" + std::to_string(S));
                 for (int c = 0; c < h->num_chunks; ++c) {
                     const char * chunk_name = names[c];
                     std::string mlc = resolve_coreml_asset(ota_dir, dir, std::string(chunk_name) + ".mlmodelc");
-                    MLModel * __strong * dst_slot = &loaded_models[c][si];
-                    dispatch_group_async(grp, q, ^{
-                        @autoreleasepool {
-                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:mlc.c_str()]];
-                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-                            cfg.functionName = [NSString stringWithUTF8String:fn.c_str()];
-                            NSError * err = nil;
-                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-                            if (!model || err) {
-                                COREML_LOG("Slot %s load error on %s: %s",
-                                           fn.c_str(), chunk_name, err ? err.localizedDescription.UTF8String : "unknown");
-                            } else {
-                                *dst_slot = model;
-                            }
-                        }
-                    });
+                    loaded_models[c][si] = load_ml_model(mlc, fn.c_str(), chunk_name);
                 }
-            }
-            {
-                std::string head_mlc = resolve_coreml_asset(ota_dir, dir, "lm_head.mlmodelc");
-                dispatch_group_async(grp, q, ^{
-                    @autoreleasepool {
-                        MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-                        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-                        if (mh_count > 0) cfg.functionName = @"single";
-                        NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
-                        NSError * err = nil;
-                        MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-                        if (!model || err) {
-                            COREML_LOG("Failed to load %s: %s", head_mlc.c_str(), err ? err.localizedDescription.UTF8String : "unknown");
-                        } else {
-                            loaded_head = model;
-                        }
+                if (si == 0) {
+                    std::string head_mlc = resolve_coreml_asset(ota_dir, dir, "lm_head.mlmodelc");
+                    loaded_head = load_ml_model(head_mlc, mh_count > 0 ? "single" : nullptr, "lm_head");
+                    if (!loaded_head) {
+                        break;
                     }
-                });
-                if (mh_count > 0) {
-                    std::string med_fn = "medusa" + std::to_string(mh_count);
-                    std::string ver_fn = "verify_s" + std::to_string(mh_count + 1);
-                    dispatch_group_async(grp, q, ^{
-                        @autoreleasepool {
-                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-                            cfg.functionName = [NSString stringWithUTF8String:med_fn.c_str()];
-                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
-                            NSError * err = nil;
-                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-                            if (model && !err) loaded_medusa = model;
-                            else COREML_LOG("Medusa head %s load skipped: %s", med_fn.c_str(), err ? err.localizedDescription.UTF8String : "?");
-                        }
-                    });
-                    dispatch_group_async(grp, q, ^{
-                        @autoreleasepool {
-                            MLModelConfiguration * cfg = [[MLModelConfiguration alloc] init];
-                            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-                            cfg.functionName = [NSString stringWithUTF8String:ver_fn.c_str()];
-                            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:head_mlc.c_str()]];
-                            NSError * err = nil;
-                            MLModel * model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
-                            if (model && !err) loaded_verify = model;
-                        }
-                    });
                 }
             }
-            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            if (loaded_head && mh_count > 0) {
+                std::string head_mlc = resolve_coreml_asset(ota_dir, dir, "lm_head.mlmodelc");
+                std::string med_fn = "medusa" + std::to_string(mh_count);
+                std::string ver_fn = "verify_s" + std::to_string(mh_count + 1);
+                loaded_medusa = load_ml_model(head_mlc, med_fn.c_str(), "lm_head_medusa");
+                loaded_verify = load_ml_model(head_mlc, ver_fn.c_str(), "lm_head_verify");
+            }
 
             std::vector<int> active_sizes;
             for (int si = 0; si < n_req; ++si) {
@@ -1751,6 +1759,7 @@ int jak_coreml_complete(
             }
         }
 
+        const auto complete_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
         // Fast path for Mode 3 (Compact 1-line protocol: `origin|dest[|flags]<|im_end|>`)
         // Tier 1: 1-shot whole-line prompt-lookup speculative verification (~85-90% of queries -> 2 ANE calls!)
         // Tier 2: Fused 4-head Medusa-MTP fallback (~10-15% complex narratives/typos -> 5 tokens/verify call!)
@@ -1771,6 +1780,10 @@ int jak_coreml_complete(
             }
 
             for (int step = 0; step < max_tokens && cur_pos < h->max_seq - 2; ++step) {
+                if (std::chrono::steady_clock::now() > complete_deadline) {
+                    COREML_LOG("compact complete hit 8s wall-clock guard at step %d", step);
+                    return -4;
+                }
                 if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
                     break;
                 }
@@ -2102,6 +2115,10 @@ int jak_coreml_complete(
         bool try_spec_field = (spec_slot >= 0 && !draft_haystack.empty());
 
         for (int step = 0; step < max_tokens && cur_pos < h->max_seq - 2; ++step) {
+            if (std::chrono::steady_clock::now() > complete_deadline) {
+                COREML_LOG("xml complete hit 8s wall-clock guard at step %d", step);
+                return -4;
+            }
             if (next_tok < 0 || llama_vocab_is_eog(h->vocab, (llama_token) next_tok)) {
                 if (fast_jump && !cur_field.empty()) {
                     out.append(cur_field);

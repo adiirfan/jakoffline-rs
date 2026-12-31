@@ -71,8 +71,8 @@ cat > "$app/Info.plist" <<PLIST
 </dict>
 </dict>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.10</string>
-<key>CFBundleVersion</key><string>15</string>
+<key>CFBundleShortVersionString</key><string>0.3.11</string>
+<key>CFBundleVersion</key><string>16</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>

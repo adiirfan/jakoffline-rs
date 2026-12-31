@@ -72,6 +72,8 @@ pub struct LocalAssistant {
     pub model_path: Option<PathBuf>,
     embedded: Option<EmbeddedLlm>,
     load_attempted: bool,
+    allow_lazy_load: bool,
+    model_loading: bool,
     pub base_origin: Option<String>,
     pub base_destination: Option<String>,
     pub base_waypoints: Option<Vec<String>>,
@@ -95,6 +97,8 @@ impl LocalAssistant {
             model_path,
             embedded: None,
             load_attempted: false,
+            allow_lazy_load: true,
+            model_loading: false,
             base_origin: None,
             base_destination: None,
             base_waypoints: None,
@@ -108,17 +112,17 @@ impl LocalAssistant {
         }
     }
 
-    pub fn ensure_loaded(&mut self) -> bool {
-        if self.embedded.is_some() {
-            return true;
+    pub fn static_prefix_for(is_compact: bool) -> String {
+        if is_compact {
+            format!("<|im_start|>system\n{COMPACT_SYSTEM_PROMPT}")
+        } else {
+            format!("<|im_start|>system\n{TOOLS_BLOCK}\n\n{SYSTEM_PROMPT}")
         }
-        if self.load_attempted {
-            return false;
-        }
-        self.load_attempted = true;
-        let Some(path) = &self.model_path else {
-            return false;
-        };
+    }
+
+    /// Load and prefix-warm an on-device model completely off the request-handling thread
+    /// so queries answer instantly via rule parser + RAPTOR while heavy CoreML/GGUF load runs.
+    pub fn load_and_warm_model(path: &Path) -> Result<EmbeddedLlm, String> {
         let threads = if cfg!(target_os = "android") {
             4
         } else {
@@ -128,29 +132,60 @@ impl LocalAssistant {
                 .unwrap_or(4)
         };
         let t0 = Instant::now();
-        match EmbeddedLlm::load(path, 2048, threads) {
-            Ok(mut llm) => {
-                // Pre-warm the static system prefix off-thread right after load
-                // so even Turn 1 gets a 100% prefix cache hit!
-                let static_prefix = if llm.is_compact {
-                    format!("<|im_start|>system\n{COMPACT_SYSTEM_PROMPT}")
-                } else {
-                    format!("<|im_start|>system\n{TOOLS_BLOCK}\n\n{SYSTEM_PROMPT}")
-                };
-                let _ = llm.warmup_prefix(&static_prefix);
-                eprintln!(
-                    "[jak-llm] Loaded on-device GGUF {} on {} (compact={}) in {:.0} ms ({} threads, prefix warmed)",
-                    llm.model_name,
-                    llm.backend_name,
-                    llm.is_compact,
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                    threads
-                );
+        let mut llm = EmbeddedLlm::load(path, 2048, threads)?;
+        let static_prefix = Self::static_prefix_for(llm.is_compact);
+        let _ = llm.warmup_prefix(&static_prefix);
+        eprintln!(
+            "[jak-llm] Loaded on-device GGUF {} on {} (compact={}) in {:.0} ms ({} threads, prefix warmed)",
+            llm.model_name,
+            llm.backend_name,
+            llm.is_compact,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            threads
+        );
+        Ok(llm)
+    }
+
+    pub fn set_allow_lazy_load(&mut self, allow: bool) {
+        self.allow_lazy_load = allow;
+    }
+
+    pub fn set_model_loading(&mut self, loading: bool) {
+        self.model_loading = loading;
+    }
+
+    pub fn attach_embedded(&mut self, model_path: PathBuf, llm: EmbeddedLlm) {
+        self.model_path = Some(model_path);
+        self.embedded = Some(llm);
+        self.load_attempted = true;
+        self.model_loading = false;
+    }
+
+    pub fn mark_model_load_failed(&mut self) {
+        self.load_attempted = true;
+        self.model_loading = false;
+    }
+
+    pub fn ensure_loaded(&mut self) -> bool {
+        if self.embedded.is_some() {
+            return true;
+        }
+        if self.load_attempted || !self.allow_lazy_load {
+            return false;
+        }
+        self.load_attempted = true;
+        let Some(path) = self.model_path.clone() else {
+            return false;
+        };
+        match Self::load_and_warm_model(&path) {
+            Ok(llm) => {
                 self.embedded = Some(llm);
+                self.model_loading = false;
                 true
             }
             Err(e) => {
                 eprintln!("[jak-llm] Embedded GGUF load skipped: {e}");
+                self.model_loading = false;
                 false
             }
         }
@@ -184,9 +219,10 @@ impl LocalAssistant {
     pub fn engine_badge(&self) -> String {
         if let Some(llm) = &self.embedded {
             format!("Qwen3.5-0.8B • {}", llm.backend_name)
-        } else if !self.load_attempted
-            && self.model_path.as_ref().is_some_and(|p| p.exists())
-            && EmbeddedLlm::compiled_in()
+        } else if self.model_loading
+            || (!self.load_attempted
+                && self.model_path.as_ref().is_some_and(|p| p.exists())
+                && EmbeddedLlm::compiled_in())
         {
             "Qwen3.5-0.8B • Loading".to_string()
         } else if self.llama_url.is_some() {
@@ -454,8 +490,9 @@ impl LocalAssistant {
             }
         }
 
-        // If no embedded GGUF model is available, let the deterministic multi-stop parser run directly.
-        if self.model_path.is_none() && self.embedded.is_none() {
+        // If no embedded model is ready yet (either absent or still loading asynchronously),
+        // let the deterministic multi-stop parser run directly so queries answer immediately!
+        if self.embedded.is_none() && (self.model_path.is_none() || self.model_loading || !self.allow_lazy_load) {
             if let Some((mut wps, has_explicit_origin)) = extract_multi_stops(trimmed) {
                 if !has_explicit_origin {
                     let fallback_orig = self.live_fallback_origin(trimmed);
@@ -801,8 +838,10 @@ impl LocalAssistant {
     }
 
     fn extract_via_embedded_llm(&mut self, user_text: &str) -> Option<(String, String, Vec<String>, Option<String>, bool, bool, f64, String)> {
-        if !self.ensure_loaded() {
-            return None;
+        if self.embedded.is_none() {
+            if !self.allow_lazy_load || self.model_loading || !self.ensure_loaded() {
+                return None;
+            }
         }
         let is_compact = self.embedded.as_ref().is_some_and(|l| l.is_compact);
         let prompt = if is_compact {
@@ -1842,6 +1881,28 @@ mod tests {
 
         let p_seat = a.build_qwen35_tool_prompt("biar dapet duduk");
         assert!(p_seat.contains("Prior route: origin=\"Tanjung Duren\", destination=\"PIK 2\"."), "seat follow-up missing prior:\n{p_seat}");
+    }
+
+    #[test]
+    fn test_instant_fallback_while_model_loading() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/jakoffline-rs/android/app/src/main/assets/tj_offline.db");
+        if !db.is_file() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("load db");
+        let mut a = LocalAssistant::with_model(Some(PathBuf::from("/nonexistent/model.mlmodelc")), None);
+        a.set_allow_lazy_load(false);
+        a.set_model_loading(true);
+        assert_eq!(a.engine_badge(), "Qwen3.5-0.8B • Loading");
+        a.set_gps_origin("@gps:-6.1040,106.7400|Fresh Market PIK".to_string());
+        let t0 = Instant::now();
+        let turn = a.ask(&router, "Mau ke ratu plaza");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let r = turn.route.as_ref().expect("route while loading");
+        assert_eq!(r.status, "ok");
+        assert!(r.destination.to_lowercase().contains("ratu plaza"), "got dest={}", r.destination);
+        assert_eq!(a.engine_badge(), "Qwen3.5-0.8B • Loading");
+        assert!(elapsed_ms < 5000.0, "fallback took too long: {elapsed_ms:.1} ms");
     }
 
     #[test]

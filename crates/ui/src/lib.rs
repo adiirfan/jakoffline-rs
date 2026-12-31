@@ -112,13 +112,15 @@ struct ChatMsg {
 }
 
 enum AiReq {
-    Query(String),
-    ApplyFilters { filters: RouteFilters, label: String },
+    Query { seq: u64, text: String },
+    ApplyFilters { seq: u64, filters: RouteFilters, label: String },
     SyncFilters(RouteFilters),
     SetGpsOrigin(String),
     RestoreRoute(RouteResponse),
     ReloadDb(PathBuf),
     LoadModel(PathBuf),
+    AttachModel { path: PathBuf, llm: jak_llm::llama_ffi::EmbeddedLlm },
+    ModelLoadFailed,
     ReloadLora {
         base_path: PathBuf,
         lora_path: PathBuf,
@@ -129,7 +131,56 @@ enum AiReq {
 
 enum AiResp {
     EngineStatus(String),
-    Turn(AssistantTurn),
+    Turn { seq: u64, turn: AssistantTurn },
+}
+
+/// Set low/utility thread QoS for background model loading so it never pegs P-cores or starves UI/GPU.
+fn set_background_loader_qos() {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        // QOS_CLASS_UTILITY = 0x11
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(0x11, 0);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        // PRIO_PROCESS = 0, nice = 8 (never inheriting render thread nice=-8!)
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        unsafe {
+            let _ = setpriority(0, 0, 8);
+        }
+    }
+}
+
+fn spawn_ai_loader(model_path: PathBuf, ai_tx: Sender<AiReq>, ai_resp_tx: Sender<AiResp>) {
+    let _ = ai_resp_tx.send(AiResp::EngineStatus("Qwen3.5-0.8B • Loading".to_string()));
+    let _ = std::thread::Builder::new()
+        .name("jak-ai-loader".to_string())
+        .spawn(move || {
+            set_background_loader_qos();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                LocalAssistant::load_and_warm_model(&model_path)
+            }));
+            match res {
+                Ok(Ok(llm)) => {
+                    let _ = ai_tx.send(AiReq::AttachModel { path: model_path, llm });
+                }
+                Ok(Err(e)) => {
+                    eprintln!("[jak-ui] async model load failed: {e}");
+                    let _ = ai_tx.send(AiReq::ModelLoadFailed);
+                }
+                Err(_) => {
+                    eprintln!("[jak-ui] async model loader panicked — falling back to Local Router");
+                    let _ = ai_tx.send(AiReq::ModelLoadFailed);
+                }
+            }
+        });
 }
 
 struct TileQueue {
@@ -350,6 +401,11 @@ pub struct JakApp {
     pub prompt_requested: bool,
     pub ai_badge: String,
     pub ai_thinking: bool,
+    ai_query_seq: u64,
+    ai_pending_seq: Option<u64>,
+    ai_thinking_since: Option<Instant>,
+    ai_last_query_text: String,
+    ai_last_gps_token: Option<String>,
     pub filters: RouteFilters,
     chat: Vec<ChatMsg>,
     pub current_route: Option<RouteResponse>,
@@ -501,9 +557,13 @@ impl JakApp {
                 });
         }
 
-        // 2. Spawn dedicated background AI worker (eagerly loads Qwen3.5-0.8B GGUF off-thread!)
-        let has_gguf = model_path.as_ref().is_some_and(|p| p.is_file());
-        let init_badge = if has_gguf && jak_llm::llama_ffi::EmbeddedLlm::compiled_in() {
+        // 2. Spawn dedicated background AI worker (NEVER blocks on heavy CoreML/GGUF load!)
+        //    plus a separate low-QoS `jak-ai-loader` thread so queries answer immediately via
+        //    pure-Rust rule parser + RAPTOR while ANE / GGUF compiles and warms in the background.
+        let has_model_asset = model_path
+            .as_ref()
+            .is_some_and(|p| p.is_file() || p.join("chunk_a.mlmodelc").exists());
+        let init_badge = if has_model_asset && jak_llm::llama_ffi::EmbeddedLlm::compiled_in() {
             "Qwen3.5-0.8B • Loading".to_string()
         } else if llama_url.is_some() {
             "Qwen3.5-0.8B • Local".to_string()
@@ -513,21 +573,28 @@ impl JakApp {
 
         let (ai_tx, ai_req_rx) = mpsc::channel::<AiReq>();
         let (ai_resp_tx, ai_rx) = mpsc::channel::<AiResp>();
+        let should_spawn_loader = has_model_asset && jak_llm::llama_ffi::EmbeddedLlm::compiled_in();
         {
             let db_for_ai = db_path.clone();
             let model_for_ai = model_path.clone();
             let url_for_ai = llama_url.clone();
             let street_for_ai = street_router.clone();
+            let tx_for_reload = ai_tx.clone();
+            let resp_for_ai = ai_resp_tx.clone();
             let _ = std::thread::Builder::new()
                 .name("jak-ai-worker".to_string())
                 .spawn(move || {
                     let Ok(mut ai_router) = TransitRouter::open(&db_for_ai) else {
+                        let _ = resp_for_ai.send(AiResp::EngineStatus("Local Router".to_string()));
                         return;
                     };
                     ai_router.set_street_router(Some(street_for_ai.clone()));
-                    let mut assistant = LocalAssistant::with_model(model_for_ai, url_for_ai);
-                    assistant.ensure_loaded();
-                    let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
+                    let mut assistant = LocalAssistant::with_model(model_for_ai.clone(), url_for_ai);
+                    assistant.set_allow_lazy_load(false);
+                    if should_spawn_loader {
+                        assistant.set_model_loading(true);
+                    }
+                    let _ = resp_for_ai.send(AiResp::EngineStatus(assistant.engine_badge()));
 
                     while let Ok(req) = ai_req_rx.recv() {
                         match req {
@@ -538,22 +605,27 @@ impl JakApp {
                                 }
                             }
                             AiReq::LoadModel(new_model) => {
-                                let _ = ai_resp_tx.send(AiResp::EngineStatus("Qwen3.5-0.8B • Loading".to_string()));
-                                assistant.load_new_model(new_model);
-                                let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
+                                assistant.set_model_loading(true);
+                                spawn_ai_loader(new_model, tx_for_reload.clone(), resp_for_ai.clone());
+                            }
+                            AiReq::AttachModel { path, llm } => {
+                                assistant.attach_embedded(path, llm);
+                                let _ = resp_for_ai.send(AiResp::EngineStatus(assistant.engine_badge()));
+                            }
+                            AiReq::ModelLoadFailed => {
+                                assistant.mark_model_load_failed();
+                                let _ = resp_for_ai.send(AiResp::EngineStatus(assistant.engine_badge()));
                             }
                             AiReq::ReloadLora { base_path, lora_path, medusa_path } => {
-                                let _ = ai_resp_tx.send(AiResp::EngineStatus("Qwen3.5-0.8B • Updating…".to_string()));
+                                let _ = resp_for_ai.send(AiResp::EngineStatus("Qwen3.5-0.8B • Updating…".to_string()));
                                 assistant.reload_lora(&base_path, &lora_path, medusa_path.as_deref());
-                                let _ = ai_resp_tx.send(AiResp::EngineStatus(assistant.engine_badge()));
+                                let _ = resp_for_ai.send(AiResp::EngineStatus(assistant.engine_badge()));
                             }
                             AiReq::SetGpsOrigin(stop_name) => {
                                 assistant.set_gps_origin(stop_name);
                             }
                             AiReq::RestoreRoute(r) => {
                                 if r.status == "ok" && !r.options.is_empty() {
-                                    // If the restored route came from a previous GPS session ("My Location (...)"),
-                                    // prefer the live gps_origin if already locked so stale coordinates never stick!
                                     let restored_orig = if r.origin.starts_with("My Location") {
                                         assistant.gps_origin.clone().unwrap_or_else(|| r.origin.clone())
                                     } else {
@@ -582,21 +654,45 @@ impl JakApp {
                             AiReq::SyncFilters(f) => {
                                 assistant.sync_filters(f);
                             }
-                            AiReq::ApplyFilters { filters, label } => {
-                                let turn = assistant.apply_filters(&ai_router, filters, &label);
-                                if ai_resp_tx.send(AiResp::Turn(turn)).is_err() {
+                            AiReq::ApplyFilters { seq, filters, label } => {
+                                let fallback_f = filters.clone();
+                                let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    assistant.apply_filters(&ai_router, filters, &label)
+                                }))
+                                .unwrap_or_else(|_| AssistantTurn {
+                                    user: label,
+                                    reply: "Could not apply filter — please retry.".to_string(),
+                                    route: None,
+                                    engine: "Local Router".to_string(),
+                                    llm_ms: 0.0,
+                                    filters: fallback_f,
+                                });
+                                if resp_for_ai.send(AiResp::Turn { seq, turn }).is_err() {
                                     break;
                                 }
                             }
-                            AiReq::Query(q) => {
-                                let turn = assistant.ask(&ai_router, &q);
-                                if ai_resp_tx.send(AiResp::Turn(turn)).is_err() {
+                            AiReq::Query { seq, text: q } => {
+                                let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    assistant.ask(&ai_router, &q)
+                                }))
+                                .unwrap_or_else(|_| {
+                                    let mut fb = LocalAssistant::new(None);
+                                    fb.gps_origin = assistant.gps_origin.clone();
+                                    fb.filters = assistant.filters.clone();
+                                    fb.ask(&ai_router, &q)
+                                });
+                                if resp_for_ai.send(AiResp::Turn { seq, turn }).is_err() {
                                     break;
                                 }
                             }
                         }
                     }
                 });
+        }
+        if should_spawn_loader {
+            if let Some(mp) = model_path.clone() {
+                spawn_ai_loader(mp, ai_tx.clone(), ai_resp_tx.clone());
+            }
         }
 
         // Pre-warm central Jakarta z=11 tiles so initial map & zoom-out never flash blank
@@ -644,7 +740,7 @@ impl JakApp {
             model_downloading: false,
             model_dl_bytes: 0,
             model_dl_total: 0,
-            model_dl_status: if has_gguf { "Installed (505 MB)".to_string() } else { "Not installed (505 MB)".to_string() },
+            model_dl_status: if has_model_asset { "Installed".to_string() } else { "Not installed (505 MB)".to_string() },
             model_dl_cancel: Arc::new(AtomicBool::new(false)),
             model_tx,
             model_rx,
@@ -674,6 +770,11 @@ impl JakApp {
             prompt_requested: false,
             ai_badge: init_badge,
             ai_thinking: false,
+            ai_query_seq: 0,
+            ai_pending_seq: None,
+            ai_thinking_since: None,
+            ai_last_query_text: String::new(),
+            ai_last_gps_token: None,
             filters: RouteFilters::default(),
             chat: vec![welcome],
             current_route: None,
@@ -707,6 +808,8 @@ impl JakApp {
 
     fn apply_turn(&mut self, turn: AssistantTurn) {
         self.ai_thinking = false;
+        self.ai_pending_seq = None;
+        self.ai_thinking_since = None;
         self.filters = turn.filters;
         let meta = match (&turn.route, turn.llm_ms > 0.5) {
             (Some(r), true) => format!("{} {:.0} ms • RAPTOR {:.1} ms • {} WIB", turn.engine, turn.llm_ms, r.elapsed_ms, r.query_time),
@@ -735,6 +838,36 @@ impl JakApp {
         self.persist_chat_history();
     }
 
+    /// Watchdog: if the AI worker ever stalls >12 s (e.g. CoreML ANE `aned` suspension),
+    /// answer immediately with the pure-Rust rule parser + RAPTOR so UI never hangs forever.
+    fn check_ai_watchdog(&mut self) -> bool {
+        if !self.ai_thinking {
+            return false;
+        }
+        let timed_out = self
+            .ai_thinking_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(12));
+        if !timed_out {
+            return false;
+        }
+        let q = self.ai_last_query_text.clone();
+        let mut fb = LocalAssistant::new(None);
+        fb.gps_origin = self.ai_last_gps_token.clone();
+        fb.filters = self.filters.clone();
+        if let Some(r) = &self.current_route {
+            if r.status == "ok" && !r.options.is_empty() {
+                fb.base_origin = Some(r.origin.clone());
+                fb.base_destination = Some(r.destination.clone());
+                fb.last_origin = Some(r.origin.clone());
+                fb.last_destination = Some(r.destination.clone());
+            }
+        }
+        let mut turn = fb.ask(&self.router, &q);
+        turn.engine = "Local Router (timeout fallback)".to_string();
+        self.apply_turn(turn);
+        true
+    }
+
     /// Async query dispatch: appends user bubble immediately and runs Qwen3.5-0.8B off-thread.
     pub fn run_query(&mut self, q: &str) {
         let trimmed = q.trim();
@@ -747,9 +880,17 @@ impl JakApp {
             meta: String::new(),
             route: None,
         });
+        self.ai_query_seq = self.ai_query_seq.wrapping_add(1);
+        let seq = self.ai_query_seq;
+        self.ai_pending_seq = Some(seq);
+        self.ai_thinking_since = Some(Instant::now());
+        self.ai_last_query_text = trimmed.to_string();
         self.chat_auto_bottom = true;
         self.ai_thinking = true;
-        let _ = self.ai_tx.send(AiReq::Query(trimmed.to_string()));
+        let _ = self.ai_tx.send(AiReq::Query {
+            seq,
+            text: trimmed.to_string(),
+        });
     }
 
     /// Trigger stateful filter toggle without spamming duplicate prompt text.
@@ -761,9 +902,15 @@ impl JakApp {
             meta: String::new(),
             route: None,
         });
+        self.ai_query_seq = self.ai_query_seq.wrapping_add(1);
+        let seq = self.ai_query_seq;
+        self.ai_pending_seq = Some(seq);
+        self.ai_thinking_since = Some(Instant::now());
+        self.ai_last_query_text = label.to_string();
         self.chat_auto_bottom = true;
         self.ai_thinking = true;
         let _ = self.ai_tx.send(AiReq::ApplyFilters {
+            seq,
             filters: next,
             label: label.to_string(),
         });
@@ -772,13 +919,16 @@ impl JakApp {
     /// Synchronous query (for headless `--shot` CLI captures and automated tests).
     pub fn run_query_sync(&mut self, q: &str) {
         self.run_query(q);
+        let want_seq = self.ai_pending_seq;
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.ai_thinking && Instant::now() < deadline {
             match self.ai_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(AiResp::EngineStatus(s)) => self.ai_badge = s,
-                Ok(AiResp::Turn(t)) => {
-                    self.apply_turn(t);
-                    break;
+                Ok(AiResp::Turn { seq, turn }) => {
+                    if want_seq == Some(seq) {
+                        self.apply_turn(turn);
+                        break;
+                    }
                 }
                 Err(_) => {}
             }
@@ -794,11 +944,16 @@ impl JakApp {
                     self.ai_badge = s;
                     changed = true;
                 }
-                AiResp::Turn(turn) => {
-                    self.apply_turn(turn);
-                    changed = true;
+                AiResp::Turn { seq, turn } => {
+                    if self.ai_pending_seq == Some(seq) {
+                        self.apply_turn(turn);
+                        changed = true;
+                    }
                 }
             }
+        }
+        if self.check_ai_watchdog() {
+            changed = true;
         }
 
         for _ in 0..8 {
@@ -910,11 +1065,16 @@ impl JakApp {
                     self.ai_badge = s;
                     changed = true;
                 }
-                AiResp::Turn(turn) => {
-                    self.apply_turn(turn);
-                    changed = true;
+                AiResp::Turn { seq, turn } => {
+                    if self.ai_pending_seq == Some(seq) {
+                        self.apply_turn(turn);
+                        changed = true;
+                    }
                 }
             }
+        }
+        if self.check_ai_watchdog() {
+            changed = true;
         }
         if self.drain_db_events() {
             changed = true;
@@ -1613,8 +1773,10 @@ impl JakApp {
         }
         let near = self.router.nearest_stops_at(lat, lon, 1);
         if let Some(st) = near.first() {
+            let tok = format!("@gps:{lat:.6},{lon:.6}|{}", st.name);
             self.gps_nearest_label = Some(format!("{} [{}] ({}m)", st.name, st.stop_type, st.distance_m));
-            let _ = self.ai_tx.send(AiReq::SetGpsOrigin(format!("@gps:{lat:.6},{lon:.6}|{}", st.name)));
+            self.ai_last_gps_token = Some(tok.clone());
+            let _ = self.ai_tx.send(AiReq::SetGpsOrigin(tok));
         } else {
             self.gps_nearest_label = Some("GPS Outside Jakarta".to_string());
         }
@@ -1883,7 +2045,9 @@ impl JakApp {
                     self.last_camera_move = Instant::now();
                     let near = self.router.nearest_stops_at(lat, lon, 1);
                     if let Some(st) = near.first() {
-                        let _ = self.ai_tx.send(AiReq::SetGpsOrigin(format!("@gps:{lat:.6},{lon:.6}|{}", st.name)));
+                        let tok = format!("@gps:{lat:.6},{lon:.6}|{}", st.name);
+                        self.ai_last_gps_token = Some(tok.clone());
+                        let _ = self.ai_tx.send(AiReq::SetGpsOrigin(tok));
                     }
                 }
             }
@@ -3792,7 +3956,7 @@ impl JakApp {
         };
         let badge_w = (renderer.measure(badge_txt, 9.8 * dp, 172.0 * dp, Weight::Bold) + 16.0 * dp).clamp(108.0 * dp, 176.0 * dp);
         let tag_r = Rect::new(panel_rect.x + pad, hy, badge_w, 21.0 * dp);
-        let (tag_bg, tag_fg) = if self.model_downloading || self.ai_thinking {
+        let (tag_bg, tag_fg) = if self.model_downloading || self.ai_thinking || self.ai_badge.contains("Loading") {
             (pal.amber_bg, pal.amber_text)
         } else if show_dl_badge {
             (Rgba::hex(0x2563EB), Rgba::hex(0xFFFFFF))
