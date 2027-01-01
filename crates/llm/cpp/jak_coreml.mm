@@ -15,6 +15,7 @@
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 
 #include "llama.h"
 #include "ggml-cpu.h"
@@ -1266,6 +1267,15 @@ void * jak_coreml_load(const char * bundle_dir_c) {
             std::sort(req_sizes.begin(), req_sizes.end());
             req_sizes.erase(std::unique(req_sizes.begin(), req_sizes.end()), req_sizes.end());
             if (req_sizes.empty() || req_sizes[0] != 1) req_sizes.insert(req_sizes.begin(), 1);
+#if TARGET_OS_IPHONE
+            // On iOS 27.x, loading >2 multifunction variants (prefill_s10/s14/s22) of the same
+            // large MIL chunk hits a 13s+ CoreML error ("functionName must be nil unless ML Program").
+            // Keeping [1, 5] gives ~2.7s warm ANE load with full decode + prefill + Medusa4 verify!
+            req_sizes.erase(
+                std::remove_if(req_sizes.begin(), req_sizes.end(), [](int s) { return s > 5; }),
+                req_sizes.end()
+            );
+#endif
             if ((int) req_sizes.size() > kMaxBatchSlots) req_sizes.resize(kMaxBatchSlots);
 
             // 1. Load vocab-only GGUF tokenizer (~10 MB, direct CPU reg so ggml NEVER initializes Metal GPU!)
@@ -1385,10 +1395,12 @@ void * jak_coreml_load(const char * bundle_dir_c) {
             for (int si = 0; si < n_req; ++si) {
                 int S = req_sizes[(size_t) si];
                 std::string fn = (S == 1) ? "decode_s1" : ("prefill_s" + std::to_string(S));
+                bool slot_ok = true;
                 for (int c = 0; c < h->num_chunks; ++c) {
                     const char * chunk_name = names[c];
                     std::string mlc = resolve_coreml_asset(ota_dir, dir, std::string(chunk_name) + ".mlmodelc");
                     loaded_models[c][si] = load_ml_model(mlc, fn.c_str(), chunk_name);
+                    if (!loaded_models[c][si]) slot_ok = false;
                 }
                 if (si == 0) {
                     std::string head_mlc = resolve_coreml_asset(ota_dir, dir, "lm_head.mlmodelc");
@@ -1396,6 +1408,10 @@ void * jak_coreml_load(const char * bundle_dir_c) {
                     if (!loaded_head) {
                         break;
                     }
+                }
+                if (!slot_ok) {
+                    // Fail fast: don't burn 13s+ per larger prefill slot after an earlier slot fails.
+                    break;
                 }
             }
             if (loaded_head && mh_count > 0) {

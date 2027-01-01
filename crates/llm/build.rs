@@ -43,6 +43,7 @@ fn main() {
         .unwrap_or_else(|_| ws_root.join("third_party").join(default_build_name));
 
     let lib_llama = llama_build.join("src/libllama.a");
+    println!("cargo:rerun-if-changed={}", lib_llama.display());
     if !lib_llama.exists() || !llama_src.join("include/llama.h").exists() {
         println!(
             "cargo:warning=jak-llm: embedded llama.cpp not found at {} (src {}); building without in-process GGUF",

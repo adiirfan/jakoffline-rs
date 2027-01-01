@@ -15,6 +15,13 @@ esac
 export IPHONEOS_DEPLOYMENT_TARGET="$min"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+llama_build="${JAK_LLAMA_BUILD:-$root/third_party/llama-build-ios-$kind}"
+if [ "${JAK_ALLOW_NO_LLM:-0}" != "1" ] && [ ! -f "$llama_build/src/libllama.a" ]; then
+  echo "ERROR: missing $llama_build/src/libllama.a — refusing to build iOS without embedded llama.cpp / CoreML ANE." >&2
+  echo "Set JAK_ALLOW_NO_LLM=1 only if you explicitly want a router-only stub build." >&2
+  exit 1
+fi
+
 (cd "$root" && cargo build --release -p jak-ios --target "$triple")
 
 app="$root/target/ios/$kind/JakOffline.app"
@@ -71,8 +78,8 @@ cat > "$app/Info.plist" <<PLIST
 </dict>
 </dict>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.11</string>
-<key>CFBundleVersion</key><string>16</string>
+<key>CFBundleShortVersionString</key><string>0.3.12</string>
+<key>CFBundleVersion</key><string>17</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>

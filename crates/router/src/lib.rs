@@ -2302,24 +2302,45 @@ impl TransitRouter {
                 orig_matched,
                 dest_matched,
             ) {
-                // Allow opposite-direction terminus re-boarding of the same route (e.g. T31 arah PIK 2 -> Shelter PIK 2 -> T31 arah Blok M),
-                // while still rejecting duplicate same-direction boarding and stop-revisit loops.
-                let unique_route_dirs: HashSet<(&str, &str)> = opt
+                // Allow opposite-direction terminus re-boarding of the same route ONLY as a 2-leg
+                // origin-to-terminus turnaround at the exact same stop (e.g. T31 arah PIK 2 ->
+                // Shelter PIK 2 -> T31 arah Blok M). Reject ALL mid-journey same-route reversals
+                // and cross-road U-turns (e.g. 1A -> JAK.52 -> Jln. Elang Laut -> Sbr. -> JAK.52).
+                let unique_routes: HashSet<&str> = opt
                     .legs
                     .iter()
-                    .map(|l| (l.route.as_str(), l.headsign.as_str()))
+                    .map(|l| l.route.as_str())
                     .collect();
+                let is_valid_terminus_turnaround = opt.legs.len() == 2
+                    && opt.legs[0].route == opt.legs[1].route
+                    && opt.legs[0].headsign != opt.legs[1].headsign
+                    && haversine_m(
+                        opt.legs[0].alight_coord[1],
+                        opt.legs[0].alight_coord[0],
+                        opt.legs[1].board_coord[1],
+                        opt.legs[1].board_coord[0],
+                    ) <= 15.0;
+                let routes_ok = unique_routes.len() == opt.legs.len() || is_valid_terminus_turnaround;
                 // Reject backtracking loops AND useless destination-overshoot legs
                 // (e.g. already arriving at Term. Poris Plawad then boarding T12 away to Taman Royal!)
                 let dest_norm = dest_matched
                     .and_then(|sid| self.stops.get(sid))
                     .map(|s| normalize_text(&s.name));
                 let mut visited_stops: HashSet<String> = HashSet::new();
+                let mut visited_coords: Vec<[f64; 2]> = Vec::new();
                 let mut has_loop = false;
                 for (li, leg) in opt.legs.iter().enumerate() {
                     let b = normalize_text(&leg.board_stop);
                     let a = normalize_text(&leg.alight_stop);
                     if b == a || visited_stops.contains(&a) {
+                        has_loop = true;
+                        break;
+                    }
+                    if !is_valid_terminus_turnaround
+                        && visited_coords.iter().any(|c| {
+                            haversine_m(c[1], c[0], leg.alight_coord[1], leg.alight_coord[0]) <= 120.0
+                        })
+                    {
                         has_loop = true;
                         break;
                     }
@@ -2331,6 +2352,8 @@ impl TransitRouter {
                     }
                     visited_stops.insert(b);
                     visited_stops.insert(a);
+                    visited_coords.push(leg.board_coord);
+                    visited_coords.push(leg.alight_coord);
                 }
                 // Reject useless origin-detour loops (e.g. riding 8K -> 8 back to Tanjung Duren Arah Timur
                 // when Tanjung Duren Arah Timur is already an immediate origin stop!).
@@ -2358,7 +2381,7 @@ impl TransitRouter {
                         }
                     }
                 }
-                if !has_loop && unique_route_dirs.len() == opt.legs.len() && !opt.legs.is_empty() {
+                if !has_loop && routes_ok && !opt.legs.is_empty() {
                     out.push((cost, opt));
                 }
             }
@@ -4219,6 +4242,42 @@ mod tests {
                     r_cheap.options[0].est_fare_idr <= 5_000,
                     "2027 Cheaper Opt 1 from {label} -> {dest} must be <=Rp 5,000 (got Rp {})!",
                     r_cheap.options[0].est_fare_idr
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_same_route_uturn_jak52_tokyo_riverside_to_muara_angke() {
+        let db = Path::new("/home/debian/.gemini/antigravity-cli/scratch/tj-offline-poc/data/tj_offline.db");
+        if !db.exists() {
+            return;
+        }
+        let router = TransitRouter::open(db).expect("open db");
+        let opts = RouteQueryOptions {
+            time_str: Some("10:52".to_string()),
+            ..Default::default()
+        };
+        let res = router.find_route("Tokyo Riverside Selatan", "Muara Angke", &opts);
+        assert_eq!(res.status, "ok");
+        println!("=== Tokyo Riverside Selatan -> Muara Angke (10:52) ===");
+        for o in &res.options {
+            let legs: Vec<String> = o
+                .legs
+                .iter()
+                .map(|l| format!("{}({} -> {}, {})", l.route, l.board_stop, l.alight_stop, l.headsign))
+                .collect();
+            println!("  Opt {}: {}m Rp{} | {}", o.option, o.est_total_min, o.est_fare_idr, legs.join(" || "));
+        }
+        for o in &res.options {
+            let mut seen = HashSet::new();
+            for l in &o.legs {
+                assert!(
+                    seen.insert(l.route.as_str()),
+                    "Option {} repeats route {}! legs={:?}",
+                    o.option,
+                    l.route,
+                    o.legs.iter().map(|x| format!("{}({}->{})", x.route, x.board_stop, x.alight_stop)).collect::<Vec<_>>()
                 );
             }
         }
