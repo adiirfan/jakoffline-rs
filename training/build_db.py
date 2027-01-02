@@ -127,7 +127,9 @@ def build_database(zip_path: Path, db_path: Path) -> None:
 
     routes: dict[str, dict] = {}
     for r in raw_routes:
-        rid = r["route_id"].strip()
+        rid = (r.get("route_id") or "").strip()
+        if not rid:
+            continue
         desc = (r.get("route_desc") or "").strip()
         default_fare = 0 if "mikro" in desc.lower() or "wisata" in desc.lower() else 3500
         raw_col = (r.get("route_color") or "").strip().lstrip("#")
@@ -144,27 +146,34 @@ def build_database(zip_path: Path, db_path: Path) -> None:
     # --- 3. Calendar ---
     calendar_rows = []
     for c in raw_calendar:
+        sid = (c.get("service_id") or "").strip()
+        if not sid:
+            continue
         mask = 0
         for bit, col in enumerate(
             ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
         ):
             if (c.get(col) or "").strip() == "1":
                 mask |= 1 << bit
-        calendar_rows.append((c["service_id"].strip(), mask))
+        calendar_rows.append((sid, mask))
 
     # --- 4. Trips & Frequencies ---
     trips: dict[str, dict] = {}
     for t in raw_trips:
-        tid = t["trip_id"].strip()
-        rid = t["route_id"].strip()
-        if rid not in routes:
+        tid = (t.get("trip_id") or "").strip()
+        rid = (t.get("route_id") or "").strip()
+        if not tid or rid not in routes:
             continue
+        try:
+            dir_id = int(t.get("direction_id") or 0)
+        except (ValueError, TypeError):
+            dir_id = 0
         trips[tid] = {
             "trip_id": tid,
             "route_id": rid,
-            "service_id": t["service_id"].strip(),
+            "service_id": (t.get("service_id") or "").strip(),
             "headsign": (t.get("trip_headsign") or "").strip(),
-            "direction_id": int(t.get("direction_id") or 0),
+            "direction_id": dir_id,
             "shape_id": (t.get("shape_id") or "").strip(),
         }
 
@@ -178,7 +187,7 @@ def build_database(zip_path: Path, db_path: Path) -> None:
             seq = int(row["shape_pt_sequence"])
             lat = float(row["shape_pt_lat"])
             lon = float(row["shape_pt_lon"])
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue
         by_shape[shid].append((seq, lat, lon))
 
@@ -202,30 +211,33 @@ def build_database(zip_path: Path, db_path: Path) -> None:
 
     freq_rows = []
     for fr in raw_freqs:
-        tid = fr["trip_id"].strip()
+        tid = (fr.get("trip_id") or "").strip()
         if tid not in trips:
             continue
-        s_sec = parse_gtfs_time(fr.get("start_time", ""))
-        e_sec = parse_gtfs_time(fr.get("end_time", ""))
+        s_sec = parse_gtfs_time(fr.get("start_time") or "")
+        e_sec = parse_gtfs_time(fr.get("end_time") or "")
         if e_sec <= s_sec:
             continue
         try:
             hw = int(float(fr.get("headway_secs") or 600))
-        except ValueError:
+        except (ValueError, TypeError):
             hw = 600
         freq_rows.append((tid, s_sec, e_sec, max(60, hw)))
 
     # --- 5. Stop times (collapse to canonical stops, dedup adjacent, monotonic times) ---
     by_trip: dict[str, list[tuple[int, str, int, int]]] = defaultdict(list)
     for st in raw_stop_times:
-        tid = st["trip_id"].strip()
-        raw_sid = st["stop_id"].strip()
+        tid = (st.get("trip_id") or "").strip()
+        raw_sid = (st.get("stop_id") or "").strip()
         if tid not in trips or raw_sid not in canonical_of:
             continue
         cid = canonical_of[raw_sid]
-        seq = int(st.get("stop_sequence") or 0)
-        arr = parse_gtfs_time(st.get("arrival_time", ""))
-        dep = parse_gtfs_time(st.get("departure_time", "")) or arr
+        try:
+            seq = int(st.get("stop_sequence") or 0)
+        except (ValueError, TypeError):
+            continue
+        arr = parse_gtfs_time(st.get("arrival_time") or "")
+        dep = parse_gtfs_time(st.get("departure_time") or "") or arr
         by_trip[tid].append((seq, cid, arr, dep))
 
     trip_stop_rows = []
@@ -284,7 +296,7 @@ def build_database(zip_path: Path, db_path: Path) -> None:
         try:
             lat = float(s["stop_lat"])
             lon = float(s["stop_lon"])
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             continue
         # Only true H* BRT haltes or stops actually served by a BRT corridor route are BRT haltes.
         # Non-BRT bus bays / terminals with location_type=1 (e.g. Blok M Jalur 2, Term. Pulo Gebang,

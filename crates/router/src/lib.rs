@@ -267,11 +267,16 @@ pub fn tj_2027_tier(route_short: &str, category: &str) -> (i64, bool, &'static s
     if r.starts_with("JAK.") || r.starts_with("JAK ") || category.eq_ignore_ascii_case("Mikrotrans") {
         return (2_000, true, "Mikrotrans");
     }
+    // Reclassified to Non-BRT Dalam Kota (Rp 5,000) effective 1-2 Jan 2027 (Dishub DKI e-0324/2026):
+    // S21 -> 1X (Ciputat - CSW), S22 -> 7X (Ciputat - Kampung Rambutan), D21 -> 8P (UI - Lebak Bulus).
+    if matches!(r.as_str(), "1X" | "7X" | "8P" | "S21" | "S22" | "D21") {
+        return (5_000, true, "TJ Non-BRT");
+    }
     // Transjabodetabek (Rp 10,000, eligible for 3h Intramoda & Multimoda!)
     if matches!(
         r.as_str(),
-        "B11" | "B21" | "B25" | "B41" | "B51" | "D11" | "D21" | "D41"
-            | "P11" | "S11" | "S21" | "S22" | "S61" | "T11" | "T12" | "T31"
+        "B11" | "B21" | "B25" | "B41" | "B51" | "D11" | "D41"
+            | "P11" | "S11" | "S61" | "T11" | "T12" | "T31"
     ) || category.eq_ignore_ascii_case("Transjabodetabek")
     {
         return (10_000, true, "Transjabodetabek");
